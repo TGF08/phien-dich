@@ -231,7 +231,9 @@ button,select,textarea,input{font:inherit;color:inherit}
       <legend>Kiểu nghe của micro</legend>
       <input type="radio" name="sr" id="sr-cont" value="cont"><label for="sr-cont">Liền một mạch</label>
       <input type="radio" name="sr" id="sr-single" value="single"><label for="sr-single">Từng câu</label>
-      <p class="help">Nếu micro tự tắt giữa chừng hoặc chữ bị lặp, đổi sang kiểu còn lại.</p>
+      <input type="radio" name="sr" id="sr-auto" value="auto"><label for="sr-auto">Tự ngắt (thử cho iOS 27)</label>
+      <p class="help">Nếu micro tự tắt giữa chừng hoặc chữ bị lặp, đổi giữa hai kiểu đầu.</p>
+      <p class="help">Kiểu Tự ngắt là bản thử cho iPhone chỉ nghe được lần bấm đầu: chạm nút micro một lần (không giữ), chờ máy đọc xong câu báo rồi nói, ngừng nói thì máy tự gửi. Trước khi thử, tắt hẳn Safari rồi mở lại trang.</p>
       <p class="help" id="mic-diag" style="white-space:pre-wrap"></p>
       <div class="row" style="width:100%">
         <button type="button" class="btn" id="mic-probe">Kiểm tra micro</button>
@@ -345,7 +347,7 @@ if (!LANGS.some((l) => l.code === prefs.lang)) prefs.lang = 'en';
 if (!MODELS[prefs.tier]) prefs.tier = 'quick';
 if (!['m', 'l', 'xl'].includes(prefs.size)) prefs.size = 'm';
 if (prefs.you !== 'chi') prefs.you = 'anh';
-if (prefs.sr !== 'single') prefs.sr = 'cont';
+if (prefs.sr !== 'single' && prefs.sr !== 'auto') prefs.sr = 'cont';
 const save = () => store.set(K_PREFS, JSON.stringify(prefs));
 save();
 const curLang = () => LANGS.find((l) => l.code === prefs.lang) || LANGS[0];
@@ -851,6 +853,16 @@ function maybeSay(t) {
 let rec = null, listening = null, press = null;
 let stopping = false, wantSend = false, stopTimer = 0, restarts = 0, lastErr = '', lastMsg = '', deniedCount = 0, holdOK = true;
 let probing = false;
+/* Kiểu Tự ngắt (bản thử). Lỗi WebKit 321436 (iOS 27): sau lượt nghe đầu, các lượt sau bật lên nhưng không ra chữ. Hai người báo lỗi đã thử trên máy thật
+   và thấy cách này chạy: cho máy đọc một câu ngắn trước mỗi lượt, bật bộ nghe ngay sau khi câu đó đọc xong, continuous = false,
+   và trang không bao giờ gọi stop() hay abort() lên lượt đang nghe. Ở kiểu này trang làm đúng như vậy. */
+const autoMode = () => prefs.sr === 'auto' && canSay;
+const CUE = {vi: 'Mời nói, máy đang nghe', zh: '请讲，我在听', en: 'Go ahead, I am listening', ja: 'どうぞ、お話しください', ko: '말씀하세요, 듣고 있어요'};
+let cueRun = 0, cueTimer = 0, cueU = null, autoWatch = 0, startAt = 0;
+function armWatch(ms) {
+  clearTimeout(autoWatch);
+  autoWatch = setTimeout(autoGiveUp, ms);
+}
 let micBase = '', micSeg = '';
 const joinText = (a, b, tight) => { a = a.trim(); b = b.trim(); return !a ? b : (!b ? a : (tight ? a + b : a + ' ' + b)); };
 const micLang = (P) => (P === 'host' ? {sr: 'vi-VN', tight: false} : curLang());
@@ -996,10 +1008,11 @@ function wireRec(r) {
     }
     runLive = true;
     micSeg = acc;
+    if (autoMode()) armWatch(8000);
     if (acc) tagWorked();
     setDraft(listening, joinText(micBase, micSeg, tight), 'mic');
   };
-  r.onstart = () => { if (r === rec) runLive = true; };
+  r.onstart = () => { if (r !== rec) return; runLive = true; logEv(curTag + ' bật sau ' + Math.round(performance.now() - startAt) + ' ms'); };
   r.onerror = (ev) => {
     if (r !== rec) return;
     runLive = true;
@@ -1042,9 +1055,11 @@ function startRec(P) {
   rec.lang = lang;
   recLang = lang;
   micLog.side = P; micLog.asked = lang; micLog.got = ''; micLog.err = ''; micLog.msg = '';
-  rec.continuous = prefs.sr !== 'single';
+  rec.continuous = prefs.sr === 'cont';
   rec.interimResults = true;
   rec.maxAlternatives = 1;
+  startAt = performance.now();
+  if (autoMode()) armWatch(10000);
   try { rec.start(); return true; } catch (e) {
     /* start() chỉ báo lỗi khi bộ nhận cũ chưa tắt hẳn (WebKit: "Recognition is being started or already started").
        Bỏ bộ cũ, tạo bộ mới và bật lại một lần ngay tại đây. */
@@ -1054,7 +1069,7 @@ function startRec(P) {
       rec = new SR();
       rec.lang = lang;
       wireRec(rec);
-      rec.continuous = prefs.sr !== 'single';
+      rec.continuous = prefs.sr === 'cont';
       rec.interimResults = true;
       rec.maxAlternatives = 1;
       rec.start();
@@ -1081,10 +1096,52 @@ function startListening(P) {
   pressEv = {t: Date.now(), side: P, ev: [], msgs: []};
   paintMic();
   if (micBase) setDraft(P, micBase, 'mic');
+  if (autoMode()) { playCue(P); return; }
   if (!startRec(P)) setTimeout(endSession, 0);
+}
+/* Kiểu Tự ngắt: đọc câu báo, đọc xong 0,4 giây thì bật bộ nghe. Nếu máy không báo đọc xong trong 5 giây thì vẫn bật. */
+function playCue(P) {
+  const my = ++cueRun;
+  let done = false;
+  const go = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(cueTimer);
+    setTimeout(() => {
+      if (my !== cueRun || listening !== P) return;
+      if (!startRec(P)) endSession();
+    }, 400);
+  };
+  const code = P === 'host' ? 'vi' : curLang().code.slice(0, 2);
+  const text = CUE[code] || CUE.en;
+  const lang = P === 'host' ? 'vi-VN' : (CUE[code] ? curLang().sr : 'en-US');
+  logEv('câu báo');
+  try {
+    speechSynthesis.cancel();
+    cueU = new SpeechSynthesisUtterance(text);
+    cueU.lang = lang;
+    cueU.onend = go;
+    cueU.onerror = go;
+    speechSynthesis.speak(cueU);
+  } catch (e) { go(); return; }
+  cueTimer = setTimeout(() => { logEv('câu báo không báo đọc xong'); go(); }, 5000);
+}
+/* Kiểu Tự ngắt: bộ nghe đã bật mà quá lâu không ra chữ hoặc không tự kết thúc. Lúc này mới bỏ lượt nghe, gửi phần chữ đã có. */
+function autoGiveUp() {
+  if (!listening || !autoMode()) return;
+  const P = listening, had = !!(micSeg || '').trim();
+  logEv(had ? 'quá 8 giây không thêm chữ và không tự kết thúc' : 'quá 10 giây không có chữ');
+  stopping = true; wantSend = true;
+  dropRec();
+  endSession();
+  if (!had) toast('Micro bật 10 giây mà không ra chữ nào. Nếu ' + (P === 'host' ? 'anh' : 'khách') + ' có nói: hiện tượng này trùng với lỗi của iOS 27 đã có người báo cho Apple (WebKit 321436). Chờ khoảng 1 phút, hoặc tắt hẳn Safari rồi mở lại trang.', 12000);
 }
 function stopListening(P, sendAfter) {
   if (listening !== P || stopping) return;
+  if (autoMode()) {                                     // kiểu Tự ngắt: trang không cắt lượt đang nghe
+    if (sendAfter) toast('Kiểu Tự ngắt: ngừng nói thì máy tự gửi, không cần chạm lại.', 4000);
+    return;
+  }
   stopping = true;
   wantSend = sendAfter;
   press = null;
@@ -1177,6 +1234,8 @@ function micProblem(P) {
 function endSession() {
   if (restartPending && !stopping) return;              // đang chờ bật lại: lượt mới sẽ tự gọi tiếp
   clearTimeout(stopTimer);
+  clearTimeout(autoWatch);
+  const auto = autoMode();
   if (!listening) return;
   const P = listening, tight = !!micLang(P).tight;
   micBase = joinText(micBase, micSeg, tight);
@@ -1200,7 +1259,7 @@ function endSession() {
     return;
   }
   const fatal = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported', 'network', 'start-failed'].includes(lastErr);
-  if (!stopping && !fatal && restarts < 8) {            // micro tự tắt trong khi người nói chưa thả nút: bật lại
+  if (!stopping && !fatal && !auto && restarts < 8) {            // micro tự tắt trong khi người nói chưa thả nút: bật lại
     restarts += 1;
     restartPending = true;
     setTimeout(() => {
@@ -1211,7 +1270,8 @@ function endSession() {
     return;
   }
   const text = micBase.trim();
-  const doSend = stopping && wantSend;
+  const doSend = (stopping && wantSend) || (auto && !fatal);   // kiểu Tự ngắt: bộ nghe tự kết thúc là gửi
+  cueRun += 1; clearTimeout(cueTimer);
   restartPending = false;
   listening = null; press = null; stopping = false;
   try { document.documentElement.lang = 'vi'; } catch (e) {}
@@ -1242,7 +1302,7 @@ function noMic(P) {
   try { els[P].ta.focus(); } catch (e) {}
 }
 function micDown(P, ev) {
-  if (!SR || !holdOK) return;                       // hai trường hợp này do sự kiện click xử lý
+  if (!SR || !holdOK || autoMode()) return;         // ba trường hợp này do sự kiện click xử lý
   if (listening === P) { stopListening(P, true); return; }   // micro đang bật kiểu chạm: lần chạm này là dừng và gửi
   if (listening || probing) return;
   press = {P, t0: performance.now()};
@@ -1461,7 +1521,7 @@ sheet.addEventListener('change', (e) => {
   else if (t.name === 'you') prefs.you = t.value === 'chi' ? 'chi' : 'anh';
   else if (t.name === 'size') prefs.size = t.value;
   else if (t.name === 'flip') prefs.flip = t.value === 'on';
-  else if (t.name === 'sr') prefs.sr = t.value === 'single' ? 'single' : 'cont';
+  else if (t.name === 'sr') prefs.sr = (t.value === 'single' || t.value === 'auto') ? t.value : 'cont';
   else return;
   save(); applyPrefs();
 });
@@ -1579,7 +1639,7 @@ for (const P of ['host', 'guest']) {
   e.mic.addEventListener('contextmenu', (ev) => ev.preventDefault());
   e.mic.addEventListener('click', (ev) => {
     if (!SR) { noMic(P); return; }
-    if (ev.detail === 0 || !holdOK) micToggle(P);    // bàn phím, hoặc máy không nhận kiểu giữ
+    if (ev.detail === 0 || !holdOK || autoMode()) micToggle(P);    // bàn phím, máy không nhận kiểu giữ, hoặc kiểu Tự ngắt
   });
   e.edit.addEventListener('click', (ev) => {
     const b = ev.target.closest && ev.target.closest('button');
