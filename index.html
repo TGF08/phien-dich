@@ -868,7 +868,7 @@ const BROWSER = IOS ? (/CriOS/.test(UA) ? 'Chrome trên iPhone (nhân Safari)' :
   : (/Android/.test(UA) ? (IS_BLINK ? 'Chrome trên Android' : 'trình duyệt Android')
   : (IS_BLINK ? 'Chrome/Edge trên máy tính' : (/Safari\//.test(UA) ? 'Safari trên máy Mac' : 'trình duyệt khác')));
 let recLang = '';
-const micLog = {side: '', asked: '', got: ''};
+const micLog = {side: '', asked: '', got: '', err: ''};
 function wireRec(r) {
   r.onresult = (ev) => {
     if (r !== rec || !listening) return;
@@ -906,7 +906,7 @@ function startRec(P) {
   lastErr = '';
   rec.lang = lang;
   recLang = lang;
-  micLog.side = P; micLog.asked = lang; micLog.got = '';
+  micLog.side = P; micLog.asked = lang; micLog.got = ''; micLog.err = '';
   rec.continuous = prefs.sr !== 'single';
   rec.interimResults = true;
   rec.maxAlternatives = 1;
@@ -962,17 +962,26 @@ function paintMicDiag() {
   if (!el) return;
   const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
   el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '.' +
-    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + '.' : '');
+    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err : '') + '.' : '');
 }
 function micProblem(P) {
   const e = lastErr;
-  if (e === 'not-allowed' || e === 'service-not-allowed') {
+  const L = curLang();
+  const tieng = P === 'host' ? 'tiếng Việt' : lowerFirst(L.vi);
+  if (e === 'service-not-allowed') {
+    /* WebKit báo lỗi này khi máy không có bộ nghe cho đúng ngôn ngữ được yêu cầu, hoặc Đọc chính tả/Siri đang tắt; đây không phải quyền micro. */
+    toast('Máy này chưa nghe được ' + tieng + ' (mã lỗi: service-not-allowed, không phải lỗi quyền micro). ' +
+      (IOS ? 'Trên iPhone: vào Cài đặt > Cài đặt chung > Bàn phím, bật Đọc chính tả, và thêm bàn phím ' + tieng + ' nếu chưa có; xong tải lại trang. ' : '') +
+      'Trong lúc chờ: chạm ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + ', chuyển bàn phím sang ' + tieng + ' và dùng micro của bàn phím.', 15000);
+    return;
+  }
+  if (e === 'not-allowed') {
     deniedCount += 1;
     if (deniedCount === 1 && holdOK && coarse) {
       holdOK = false;
-      toast('Nếu vừa bấm cho phép micro thì giữ nút nói lại. Nếu vẫn không nghe: chạm một lần để bật micro, chạm lần nữa để gửi.', 7000);
+      toast('Nếu vừa bấm cho phép micro thì giữ nút nói lại. Nếu vẫn không nghe: chạm một lần để bật micro, chạm lần nữa để gửi. (mã lỗi: not-allowed)', 8000);
     } else {
-      toast('Trình duyệt chưa cho trang dùng micro hoặc nhận giọng nói. Trên iPhone: bật Đọc chính tả trong Cài đặt > Cài đặt chung > Bàn phím, và cho phép Micro cho trang này trong Safari.', 9000);
+      toast('Trình duyệt chưa cho trang dùng micro (mã lỗi: not-allowed). Trên iPhone: bấm biểu tượng aA hoặc chữ trên thanh địa chỉ Safari, chọn Cài đặt trang web, đặt Micro là Cho phép, rồi tải lại trang.', 9000);
     }
   } else if (e === 'language-not-supported') {
     toast('Máy này không nhận giọng ' + (P === 'host' ? 'tiếng Việt' : lowerFirst(curLang().vi)) + '. Hãy gõ thay cho nói.', 6000);
@@ -1001,6 +1010,7 @@ function endSession() {
   listening = null; press = null; stopping = false;
   try { document.documentElement.lang = 'vi'; } catch (e) {}
   paintMic();
+  if (lastErr) micLog.err = lastErr;
   if (fatal) micProblem(P);
   if (text) {
     const wrong = heardWrong(P, text);
