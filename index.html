@@ -232,12 +232,12 @@ button,select,textarea,input{font:inherit;color:inherit}
       <input type="radio" name="sr" id="sr-cont" value="cont"><label for="sr-cont">Liền một mạch</label>
       <input type="radio" name="sr" id="sr-single" value="single"><label for="sr-single">Từng câu</label>
       <p class="help">Nếu micro tự tắt giữa chừng hoặc chữ bị lặp, đổi sang kiểu còn lại.</p>
-      <p class="help" id="mic-diag"></p>
+      <p class="help" id="mic-diag" style="white-space:pre-wrap"></p>
       <div class="row" style="width:100%">
         <button type="button" class="btn" id="mic-probe">Kiểm tra micro</button>
-        <button type="button" class="btn" id="mic-probe-copy" hidden>Chép kết quả</button>
+        <button type="button" class="btn" id="mic-probe-copy">Chép kết quả</button>
       </div>
-      <p class="help">Kiểm tra micro hỏi máy lần lượt từng thứ tiếng xem Safari có chịu nghe không, mất chừng 10 giây, không cần nói gì và không gọi Claude.</p>
+      <p class="help">Kiểm tra micro hỏi máy lần lượt từng thứ tiếng xem Safari có chịu nghe không, mất chừng 10 giây, không cần nói gì và không gọi Claude. Chép kết quả chép dòng chẩn đoán, nhật ký 30 lần bấm micro gần nhất và kết quả kiểm tra; trong đó không có khóa và không có lời đã nói.</p>
       <p class="help" id="mic-probe-out" role="status" style="white-space:pre-wrap" hidden></p>
     </fieldset>
 
@@ -879,7 +879,9 @@ const micLog = {side: '', asked: '', got: '', err: '', msg: ''};
 /* Mỗi ngôn ngữ có vài cách viết mã. Safari tạo bộ nhận của Apple theo đúng chuỗi mã trang gửi vào, nên nếu máy
    từ chối một cách viết (service-not-allowed / language-not-supported) thì lần bấm sau trang thử cách viết kế tiếp,
    và nhớ cách viết đã nghe được cho những lần sau. */
-const K_SRTAG = 'pd2c.srtag';
+const K_SRTAG = 'pd2c.srtag2';                          // khóa mới: bỏ các mã mà bản trước đã nhớ sau một lần bị từ chối
+const K_SRLOG = 'pd2c.srlog';
+try { store.del('pd2c.srtag'); } catch (e) {}
 const TAGS = {
   'zh-CN': ['zh-CN', 'zh-Hans-CN', 'zh_CN', 'cmn-Hans-CN', 'zh-Hans', 'zh'],
   'zh-TW': ['zh-TW', 'zh-Hant-TW', 'zh_TW', 'cmn-Hant-TW', 'zh-Hant'],
@@ -897,39 +899,87 @@ const START_ERRS = ['service-not-allowed', 'language-not-supported', 'not-allowe
 const isPermMsg = (m) => /permission check/i.test(m || '');
 let goodTag = {};
 try { goodTag = JSON.parse(store.get(K_SRTAG) || '{}') || {}; } catch (e) { goodTag = {}; }
-const badTags = {};                                     // cách viết bị từ chối trong lần mở trang này
-const tagTries = [];                                    // nhật ký thử: {tag, result}
 let curTag = '', curBase = '', tagHeard = false, altTold = false;
 let tagJudged = false, failedTag = '', nextTag = '';    // kết quả xét mã của lượt nghe đang chạy
+let badNow = [], badAt = 0;                             // mã bị từ chối trong lần giữ nút này (giữ lại nếu người nói thả tay khi trang thử dở)
+let sameTries = 0;                                      // số lần đã hỏi lại đúng mã vừa bị từ chối
+const goodFails = {};                                   // số lần giữ nút liên tiếp mà mã đang nhớ bị từ chối
+const primaryAt = {};                                   // lúc gần nhất mã chính của một thứ tiếng bị từ chối
 const deadBase = {};                                    // thứ tiếng mà mọi mã đều đã bị từ chối trong lần mở trang này
+const saveGood = () => store.set(K_SRTAG, JSON.stringify(goodTag));
+/* Thứ tự hỏi trong một lần giữ nút. Mã chính (zh-CN, vi-VN…) luôn được hỏi trước; nếu máy này từng nghe được bằng một mã khác
+   thì mã chính chỉ được hỏi lại mỗi phút một lần, để máy tự quay về mã chính khi mã chính dùng lại được. */
+function tagOrder(base) {
+  const list = tagsFor(base), g = goodTag[base];
+  if (deadBase[base]) return [list[0]];
+  if (!g || g === list[0] || !list.includes(g)) return list;
+  const rest = list.filter((t) => t !== list[0] && t !== g);
+  return Date.now() - (primaryAt[base] || 0) < 60000 ? [g, list[0]].concat(rest) : [list[0], g].concat(rest);
+}
 function pickTag(base) {
-  const list = tagsFor(base), bad = badTags[base] || [];
-  if (goodTag[base] && !bad.includes(goodTag[base])) return goodTag[base];
-  return list.find((t) => !bad.includes(t)) || list[0];
+  const order = tagOrder(base);
+  return order.find((t) => !badNow.includes(t)) || order[0];
 }
 function tagWorked() {
   if (tagHeard || !curBase) return;
   tagHeard = true;
   delete deadBase[curBase];
-  const lastTry = tagTries[tagTries.length - 1];
-  if (!lastTry || lastTry.tag !== curTag || lastTry.result !== 'nghe được') tagTries.push({tag: curTag, result: 'nghe được'});
-  if (tagTries.length > 24) tagTries.splice(0, tagTries.length - 24);
-  if (goodTag[curBase] !== curTag) { goodTag[curBase] = curTag; store.set(K_SRTAG, JSON.stringify(goodTag)); }
+  goodFails[curBase] = 0;
+  badNow = []; sameTries = 0;
+  logEv(curTag + ' nghe được');
+  if (goodTag[curBase] !== curTag) { goodTag[curBase] = curTag; saveGood(); }
   if (isAltTag(curBase, curTag) && !altTold) {
     altTold = true;
     toast('Safari trên máy này từ chối bộ nghe ' + curBase + ' nhưng nhận bộ ' + curTag + ', nên trang dùng bộ ' + curTag + '. Cứ nói bình thường; chữ hiện ra có thể là chữ ' + (/TW|Hant/.test(curTag) ? 'phồn thể' : 'giản thể') + ', lời dịch không đổi.', 9000);
   }
 }
-/* Trả về cách viết sẽ thử lần sau, hoặc '' nếu đã thử hết. */
-function tagFailed(code) {
-  tagTries.push({tag: curTag, result: code + (lastMsg ? ': ' + lastMsg : '')});
-  if (tagTries.length > 24) tagTries.splice(0, tagTries.length - 24);
-  const bad = badTags[curBase] = badTags[curBase] || [];
-  if (!bad.includes(curTag)) bad.push(curTag);
-  if (goodTag[curBase] === curTag) { delete goodTag[curBase]; store.set(K_SRTAG, JSON.stringify(goodTag)); }
-  const next = tagsFor(curBase).find((t) => !bad.includes(t)) || '';
-  if (!next) badTags[curBase] = [];                     // thử hết rồi: lần bấm sau bắt đầu lại từ đầu
+/* Máy vừa từ chối mã đang hỏi. Trả về mã sẽ hỏi tiếp (có thể là chính mã đó), hoặc '' nếu đã hỏi hết.
+   Một lần từ chối không đủ để bỏ mã: mã chính được hỏi lại 1 lần, mã máy này từng nghe được thì hỏi lại 2 lần,
+   vì iPhone có lúc báo bộ nghe chưa sẵn sàng rồi lại sẵn sàng. Mã đang nhớ chỉ bị quên sau 3 lần giữ nút liên tiếp bị từ chối. */
+function tagFailed() {
+  const list = tagsFor(curBase), g = goodTag[curBase];
+  const allow = curTag === g ? 2 : (curTag === list[0] ? 1 : 0);
+  if (sameTries < allow) { sameTries += 1; return curTag; }
+  sameTries = 0;
+  if (!badNow.includes(curTag)) badNow.push(curTag);
+  badAt = Date.now();
+  if (curTag === list[0]) primaryAt[curBase] = Date.now();
+  if (curTag === g) {
+    goodFails[curBase] = (goodFails[curBase] || 0) + 1;
+    if (goodFails[curBase] >= 3) { delete goodTag[curBase]; goodFails[curBase] = 0; saveGood(); }
+  }
+  const next = tagOrder(curBase).find((t) => !badNow.includes(t)) || '';
+  if (!next) badNow = [];                               // hỏi hết rồi: lần giữ sau bắt đầu lại từ đầu
   return next;
+}
+/* Nhật ký các lần bấm micro, lưu trên máy để còn sau khi tải lại trang. Chỉ ghi giờ, phía, mã đã hỏi, mã lỗi và câu lỗi của trình duyệt;
+   không ghi lời đã nói, không ghi khóa. */
+let srLog = [];
+try { srLog = JSON.parse(store.get(K_SRLOG) || '[]') || []; if (!Array.isArray(srLog)) srLog = []; } catch (e) { srLog = []; }
+let pressEv = null;
+function logEv(text) {
+  if (!pressEv) return;
+  const last = pressEv.ev[pressEv.ev.length - 1];
+  if (last && last.text === text) last.n += 1; else pressEv.ev.push({text, n: 1});
+}
+function logPressEnd(outcome) {
+  if (!pressEv) return;
+  const d = new Date(pressEv.t), two = (n) => String(n).padStart(2, '0');
+  const line = two(d.getDate()) + '/' + two(d.getMonth() + 1) + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds()) +
+    ' ' + (pressEv.side === 'host' ? 'phía Việt' : 'phía khách') + ', bật ' + ((Date.now() - pressEv.t) / 1000).toFixed(1) + ' giây: ' +
+    pressEv.ev.map((e) => e.text + (e.n > 1 ? ' ×' + e.n : '')).concat(outcome).join(' > ');
+  pressEv = null;
+  srLog.push(clip(line, 600));
+  if (srLog.length > 30) srLog.splice(0, srLog.length - 30);
+  store.set(K_SRLOG, JSON.stringify(srLog));
+}
+/* Mỗi lần bật bộ nghe có một số thứ tự. Sự kiện end chỉ được tính cho lượt đang chạy khi lượt đó đã có start, result hoặc error
+   (hoặc trang vừa yêu cầu dừng), và mỗi lượt chỉ kết thúc một lần; nhờ đó sự kiện đến muộn của lượt trước không làm hỏng lượt sau. */
+let runId = 0, runLive = false, runEnded = false, restartPending = false;
+function runOver(id) {
+  if (id !== runId || runEnded) return;
+  runEnded = true;
+  endSession();
 }
 function wireRec(r) {
   r.onresult = (ev) => {
@@ -944,18 +994,28 @@ function wireRec(r) {
       else if (a && a.endsWith(b)) continue;
       else acc = joinText(acc, piece, tight);
     }
+    runLive = true;
     micSeg = acc;
     if (acc) tagWorked();
     setDraft(listening, joinText(micBase, micSeg, tight), 'mic');
   };
+  r.onstart = () => { if (r === rec) runLive = true; };
   r.onerror = (ev) => {
     if (r !== rec) return;
+    runLive = true;
     lastErr = (ev && ev.error) || 'unknown';
     lastMsg = clip(String((ev && ev.message) || '').trim(), 140);
+    const seen = !!(pressEv && lastMsg && pressEv.msgs.includes(lastMsg));   // câu lỗi giống nhau chỉ ghi một lần cho mỗi lần bấm
+    if (pressEv && lastMsg && !seen) pressEv.msgs.push(lastMsg);
+    logEv(curTag + ' ' + lastErr + (lastMsg && !seen ? ' "' + lastMsg + '"' : ''));
     /* Mã nguồn WebKit: lỗi ở bước kiểm tra trước khi nghe chỉ bắn sự kiện error, không bắn end. Tự kết thúc lượt ở đây. */
-    if (START_ERRS.includes(lastErr)) setTimeout(() => { if (r === rec && listening) endSession(); }, 120);
+    const id = runId;
+    if (START_ERRS.includes(lastErr)) setTimeout(() => { if (r === rec && listening) runOver(id); }, 40);
   };
-  r.onend = () => { if (r === rec) endSession(); };
+  r.onend = () => {
+    if (r !== rec || !(runLive || stopping)) return;
+    runOver(runId);
+  };
 }
 /* Bỏ bộ nhận đang dùng để lần bật sau tạo bộ mới; sự kiện đến muộn của bộ cũ bị bỏ qua. */
 function dropRec() {
@@ -969,6 +1029,7 @@ function startRec(P) {
   const base = micLang(P).sr;
   const lang = pickTag(base);
   curBase = base; curTag = lang; tagHeard = false; tagJudged = false; failedTag = ''; nextTag = '';
+  runId += 1; runLive = false; runEnded = false; restartPending = false;
   /* Safari dựng bộ nhận theo ngôn ngữ của trang nếu lúc đó lang còn trống: đổi ngôn ngữ trang sang tiếng của người nói trước. */
   try { document.documentElement.lang = lang; } catch (e) {}
   if (rec && IS_BLINK && recLang !== lang) dropRec();
@@ -984,7 +1045,28 @@ function startRec(P) {
   rec.continuous = prefs.sr !== 'single';
   rec.interimResults = true;
   rec.maxAlternatives = 1;
-  try { rec.start(); return true; } catch (e) { lastErr = 'start-failed'; return false; }
+  try { rec.start(); return true; } catch (e) {
+    /* start() chỉ báo lỗi khi bộ nhận cũ chưa tắt hẳn (WebKit: "Recognition is being started or already started").
+       Bỏ bộ cũ, tạo bộ mới và bật lại một lần ngay tại đây. */
+    logEv(lang + ' start-failed "' + clip(String((e && e.message) || e), 140) + '"');
+    dropRec();
+    try {
+      rec = new SR();
+      rec.lang = lang;
+      wireRec(rec);
+      rec.continuous = prefs.sr !== 'single';
+      rec.interimResults = true;
+      rec.maxAlternatives = 1;
+      rec.start();
+      return true;
+    } catch (e2) {
+      lastErr = 'start-failed';
+      lastMsg = clip(String((e2 && e2.message) || e2), 140);
+      logEv(lang + ' start-failed "' + lastMsg + '"');
+      runEnded = true;
+      return false;
+    }
+  }
 }
 function startListening(P) {
   if (probing) return;
@@ -994,6 +1076,9 @@ function startListening(P) {
   micBase = isEdit ? '' : els[P].ta.value.trim();     // chữ đang gõ dở được nối với lời nói
   if (!isEdit) { els[P].ta.value = ''; grow(els[P].ta); }
   listening = P; stopping = false; wantSend = false; restarts = 0; micSeg = '';
+  if (Date.now() - badAt > 60000) badNow = [];
+  sameTries = 0;
+  pressEv = {t: Date.now(), side: P, ev: [], msgs: []};
   paintMic();
   if (micBase) setDraft(P, micBase, 'mic');
   if (!startRec(P)) setTimeout(endSession, 0);
@@ -1047,8 +1132,8 @@ function paintMicDiag() {
   const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
   el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '. ' + deviceInfo() + '.' +
     (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err + (micLog.msg ? ' (' + micLog.msg + ')' : '') : '') + '.' : '') +
-    (tagTries.length ? ' Đã thử: ' + tagTries.map((t) => t.tag + ' (' + t.result + ')').join(', ') + '.' : '') +
-    (Object.keys(goodTag).length ? ' Mã đang dùng: ' + Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') + '.' : '');
+    (Object.keys(goodTag).length ? ' Mã máy này đã nghe được: ' + Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') + '.' : '') +
+    (srLog.length ? '\nCác lần bấm micro gần nhất:\n' + srLog.slice(-6).join('\n') : '');
 }
 function micProblem(P) {
   const e = lastErr;
@@ -1062,8 +1147,8 @@ function micProblem(P) {
   }
   if (e === 'service-not-allowed' || e === 'language-not-supported') {
     if (nextTag && !deadBase[curBase]) {
-      /* Người nói thả nút khi trang đang thử dở các mã: lần giữ sau thử tiếp từ mã kế. */
-      toast('Máy từ chối mã ' + failedTag + ' (mã lỗi: ' + e + ').' + why + ' Trang đang thử mã kế tiếp là ' + nextTag + ': giữ nút micro lâu hơn một chút rồi nói.', 9000);
+      /* Người nói thả nút khi trang đang hỏi dở: lần giữ sau hỏi tiếp. */
+      toast('Máy vừa từ chối mã ' + failedTag + ' (mã lỗi: ' + e + ').' + why + ' Trang đang hỏi ' + (nextTag === failedTag ? 'lại mã đó' : 'mã kế tiếp là ' + nextTag) + ': giữ nút micro lâu hơn một chút rồi nói.', 9000);
       return;
     }
     /* Mã nguồn WebKit: lỗi này phát ra khi iPhone trả lời bộ nhận giọng nói của mã được hỏi là không có hoặc chưa sẵn sàng. Trang web không bỏ qua được bước đó. */
@@ -1090,6 +1175,7 @@ function micProblem(P) {
   }
 }
 function endSession() {
+  if (restartPending && !stopping) return;              // đang chờ bật lại: lượt mới sẽ tự gọi tiếp
   clearTimeout(stopTimer);
   if (!listening) return;
   const P = listening, tight = !!micLang(P).tight;
@@ -1101,24 +1187,32 @@ function endSession() {
   if (langErr && !tagJudged) {
     tagJudged = true;
     failedTag = curTag;
-    nextTag = tagFailed(lastErr);
+    nextTag = tagFailed();
     if (!nextTag) deadBase[curBase] = true;
   }
-  if (langErr && nextTag && !stopping && !deadBase[curBase]) {
+  if (langErr && nextTag && !stopping) {
+    restartPending = true;
     setTimeout(() => {
+      restartPending = false;
       if (listening !== P) return;
       if (stopping || !startRec(P)) endSession();
-    }, 80);
+    }, nextTag === failedTag ? 300 : 40);               // hỏi lại đúng mã cũ thì chờ lâu hơn một chút
     return;
   }
   const fatal = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported', 'network', 'start-failed'].includes(lastErr);
   if (!stopping && !fatal && restarts < 8) {            // micro tự tắt trong khi người nói chưa thả nút: bật lại
     restarts += 1;
-    setTimeout(() => { if (listening === P && !stopping && !startRec(P)) endSession(); }, 150);
+    restartPending = true;
+    setTimeout(() => {
+      restartPending = false;
+      if (listening !== P) return;
+      if (stopping || !startRec(P)) endSession();
+    }, 150);
     return;
   }
   const text = micBase.trim();
   const doSend = stopping && wantSend;
+  restartPending = false;
   listening = null; press = null; stopping = false;
   try { document.documentElement.lang = 'vi'; } catch (e) {}
   paintMic();
@@ -1129,6 +1223,7 @@ function endSession() {
     micLog.got = wrong ? (P === 'host' ? 'không giống tiếng Việt' : 'giống tiếng Việt') : 'đúng tiếng';
     if (wrong) warnWrongLang(P);
   }
+  logPressEnd((text ? 'kết thúc có chữ, ' + micLog.got : 'kết thúc không có chữ') + (restarts ? ', tự bật lại ' + restarts + ' lần' : ''));
   if (text && doSend) {
     draft[P].text = text;
     commit(P, text);
@@ -1220,13 +1315,12 @@ function probeVerdict(by) {
   return 'Kết luận: chưa đủ rõ để kết luận từ kết quả trên.';
 }
 async function runProbe() {
-  const out = $('mic-probe-out'), btn = $('mic-probe'), cp = $('mic-probe-copy');
+  const out = $('mic-probe-out'), btn = $('mic-probe');
   if (!SR) { out.hidden = false; out.textContent = 'Trình duyệt này không có bộ nhận giọng nói, nên không kiểm tra được.'; return; }
   if (listening || probing) return;
   probing = true;
   paintMic();
   btn.disabled = true;
-  cp.hidden = true;
   out.hidden = false;
   out.className = 'help';
   const list = PROBES.slice();
@@ -1246,27 +1340,26 @@ async function runProbe() {
       lines.push(probeLine(res, label));
       await new Promise((ok) => setTimeout(ok, 350));          // cho máy nhả micro trước khi hỏi mã kế
     }
-    /* Dùng kết quả cho nút micro: bỏ qua sẵn các mã vừa bị từ chối, và cho phép thử lại đủ vòng. */
-    for (const base of Object.keys(TAGS)) {
-      delete deadBase[base];
-      badTags[base] = tagsFor(base).filter((t) => by[t] && by[t].state === 'err');
-      if (badTags[base].length === tagsFor(base).length) badTags[base] = [];
-    }
+    /* Sau khi kiểm tra, nút micro được hỏi lại đủ vòng các mã. */
+    for (const base of Object.keys(deadBase)) delete deadBase[base];
+    badNow = [];
     probeText = head + '\n' + lines.join('\n') + '\n' + probeVerdict(by);
   } catch (e) {
     probeText = head + '\n' + lines.join('\n') + '\nKiểm tra bị dừng giữa chừng.';
   }
   out.textContent = probeText;
-  cp.hidden = false;
   btn.disabled = false;
   probing = false;
   paintMic();
 }
 $('mic-probe').addEventListener('click', runProbe);
 $('mic-probe-copy').addEventListener('click', () => {
-  if (!probeText) return;
-  const manual = () => toast('Trình duyệt không cho chép tự động. Chụp màn hình phần kết quả giúp em.');
-  try { navigator.clipboard.writeText(probeText).then(() => toast('Đã chép kết quả kiểm tra micro.'), manual); } catch (e) { manual(); }
+  const text = 'Chẩn đoán micro, chép lúc ' + new Date().toLocaleString('vi-VN') + '\nTrình duyệt: ' + BROWSER + '. ' + deviceInfo() + '.' +
+    '\nMã máy này đã nghe được: ' + (Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') || 'chưa có') + '.' +
+    '\nNhật ký bấm micro (mới nhất ở cuối):\n' + (srLog.join('\n') || 'chưa có lần nào') +
+    '\n' + (probeText || 'Chưa chạy Kiểm tra micro.');
+  const manual = () => toast('Trình duyệt không cho chép tự động. Chụp màn hình phần chẩn đoán giúp em.');
+  try { navigator.clipboard.writeText(text).then(() => toast('Đã chép chẩn đoán micro.'), manual); } catch (e) { manual(); }
 });
 
 /* ---------- Khóa API ---------- */
