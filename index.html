@@ -1112,9 +1112,9 @@ const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
 function warnWrongLang(P) {
   const L = curLang();
   if (P === 'guest') {
-    toast('Máy vừa nghe phía khách thành tiếng Việt, không phải ' + lowerFirst(L.vi) + ' (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: chạm ô nhập phía khách, chuyển bàn phím điện thoại sang ' + lowerFirst(L.vi) + ' và dùng micro của bàn phím.', 12000);
+    toast('Máy vừa nghe phía khách thành tiếng Việt, không phải ' + lowerFirst(L.vi) + ' (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: gõ vào ô nhập phía khách.', 12000);
   } else {
-    toast('Máy vừa nghe phía tiếng Việt thành tiếng khác (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: chạm ô nhập tiếng Việt, chuyển bàn phím sang tiếng Việt và dùng micro của bàn phím.', 12000);
+    toast('Máy vừa nghe phía tiếng Việt thành tiếng khác (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: gõ vào ô nhập tiếng Việt.', 12000);
   }
 }
 /* Thông tin máy để so hai điện thoại với nhau: số bản Safari (trên iPhone, Safari đi kèm iOS nên số này cho biết bản iOS), ngôn ngữ máy. Không chứa khóa. */
@@ -1153,7 +1153,7 @@ function micProblem(P) {
     }
     /* Mã nguồn WebKit: lỗi này phát ra khi iPhone trả lời bộ nhận giọng nói của mã được hỏi là không có hoặc chưa sẵn sàng. Trang web không bỏ qua được bước đó. */
     toast('iPhone này trả lời Safari là chưa có bộ nhận giọng nói ' + tieng + ', trang đã hỏi hết các mã (mã lỗi: ' + e + ').' + why +
-      ' Mở Cài đặt của trang, bấm Kiểm tra micro để xem máy nhận những thứ tiếng nào. Trong lúc chờ: chạm ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + ', chuyển bàn phím sang ' + tieng + ' và dùng micro của bàn phím.', 15000);
+      ' Mở Cài đặt của trang, bấm Kiểm tra micro để xem máy nhận những thứ tiếng nào. Trong lúc chờ: gõ vào ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + '.', 15000);
     return;
   }
   if (e === 'not-allowed') {
@@ -1410,7 +1410,7 @@ function applyPrefs() {
   els.guest.pane.lang = L.sr;
   els.guest.pane.dir = L.rtl ? 'rtl' : 'ltr';
   els.guest.ta.placeholder = L.ph;
-  els.guest.ta.lang = L.sr;
+  els.guest.ta.lang = '';                            // bản thử: ô nhập phía khách không mang nhãn ngôn ngữ, để loại trừ việc nhãn làm iPhone chọn bàn phím
   $('flip').setAttribute('aria-pressed', String(prefs.flip));
   $('lang').value = prefs.lang;
   $('tier-' + prefs.tier).checked = true;
