@@ -869,6 +869,42 @@ const BROWSER = IOS ? (/CriOS/.test(UA) ? 'Chrome trên iPhone (nhân Safari)' :
   : (IS_BLINK ? 'Chrome/Edge trên máy tính' : (/Safari\//.test(UA) ? 'Safari trên máy Mac' : 'trình duyệt khác')));
 let recLang = '';
 const micLog = {side: '', asked: '', got: '', err: ''};
+/* Mỗi ngôn ngữ có vài cách viết mã. Safari tạo bộ nhận của Apple theo đúng chuỗi mã trang gửi vào, nên nếu máy
+   từ chối một cách viết (service-not-allowed / language-not-supported) thì lần bấm sau trang thử cách viết kế tiếp,
+   và nhớ cách viết đã nghe được cho những lần sau. */
+const K_SRTAG = 'pd2c.srtag';
+const TAGS = {
+  'zh-CN': ['zh-CN', 'zh-Hans-CN', 'zh_CN', 'cmn-Hans-CN', 'zh-Hans', 'zh'],
+  'zh-TW': ['zh-TW', 'zh-Hant-TW', 'zh_TW', 'cmn-Hant-TW', 'zh-Hant'],
+  'vi-VN': ['vi-VN', 'vi_VN', 'vi']
+};
+const tagsFor = (base) => TAGS[base] || [base, base.replace('-', '_'), base.split('-')[0]];
+let goodTag = {};
+try { goodTag = JSON.parse(store.get(K_SRTAG) || '{}') || {}; } catch (e) { goodTag = {}; }
+const badTags = {};                                     // cách viết bị từ chối trong lần mở trang này
+const tagTries = [];                                    // nhật ký thử: {tag, result}
+let curTag = '', curBase = '', tagHeard = false;
+function pickTag(base) {
+  const list = tagsFor(base), bad = badTags[base] || [];
+  if (goodTag[base] && !bad.includes(goodTag[base])) return goodTag[base];
+  return list.find((t) => !bad.includes(t)) || list[0];
+}
+function tagWorked() {
+  if (tagHeard || !curBase) return;
+  tagHeard = true;
+  tagTries.push({tag: curTag, result: 'nghe được'});
+  if (goodTag[curBase] !== curTag) { goodTag[curBase] = curTag; store.set(K_SRTAG, JSON.stringify(goodTag)); }
+}
+/* Trả về cách viết sẽ thử lần sau, hoặc '' nếu đã thử hết. */
+function tagFailed(code) {
+  tagTries.push({tag: curTag, result: code});
+  const bad = badTags[curBase] = badTags[curBase] || [];
+  if (!bad.includes(curTag)) bad.push(curTag);
+  if (goodTag[curBase] === curTag) { delete goodTag[curBase]; store.set(K_SRTAG, JSON.stringify(goodTag)); }
+  const next = tagsFor(curBase).find((t) => !bad.includes(t)) || '';
+  if (!next) badTags[curBase] = [];                     // thử hết rồi: lần bấm sau bắt đầu lại từ đầu
+  return next;
+}
 function wireRec(r) {
   r.onresult = (ev) => {
     if (r !== rec || !listening) return;
@@ -883,13 +919,16 @@ function wireRec(r) {
       else acc = joinText(acc, piece, tight);
     }
     micSeg = acc;
+    if (acc) tagWorked();
     setDraft(listening, joinText(micBase, micSeg, tight), 'mic');
   };
   r.onerror = (ev) => { if (r === rec) lastErr = (ev && ev.error) || 'unknown'; };
   r.onend = () => { if (r === rec) endSession(); };
 }
 function startRec(P) {
-  const lang = micLang(P).sr;
+  const base = micLang(P).sr;
+  const lang = pickTag(base);
+  curBase = base; curTag = lang; tagHeard = false;
   /* Safari dựng bộ nhận theo ngôn ngữ của trang nếu lúc đó lang còn trống: đổi ngôn ngữ trang sang tiếng của người nói trước. */
   try { document.documentElement.lang = lang; } catch (e) {}
   if (rec && IS_BLINK && recLang !== lang) {
@@ -962,12 +1001,21 @@ function paintMicDiag() {
   if (!el) return;
   const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
   el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '.' +
-    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err : '') + '.' : '');
+    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err : '') + '.' : '') +
+    (tagTries.length ? ' Đã thử: ' + tagTries.map((t) => t.tag + ' (' + t.result + ')').join(', ') + '.' : '') +
+    (Object.keys(goodTag).length ? ' Mã đang dùng: ' + Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') + '.' : '');
 }
 function micProblem(P) {
   const e = lastErr;
   const L = curLang();
   const tieng = P === 'host' ? 'tiếng Việt' : lowerFirst(L.vi);
+  if (e === 'service-not-allowed' || e === 'language-not-supported') {
+    const tried = curTag, next = tagFailed(e);
+    if (next) {
+      toast('Máy từ chối mã ngôn ngữ ' + tried + ' (mã lỗi: ' + e + '). Trang đã đổi sang cách viết khác là ' + next + '. Giữ nút micro nói lại một lần nữa.', 9000);
+      return;
+    }
+  }
   if (e === 'service-not-allowed') {
     /* WebKit báo lỗi này khi máy không có bộ nghe cho đúng ngôn ngữ được yêu cầu, hoặc Đọc chính tả/Siri đang tắt; đây không phải quyền micro. */
     toast('Máy này chưa nghe được ' + tieng + ' (mã lỗi: service-not-allowed, không phải lỗi quyền micro). ' +
