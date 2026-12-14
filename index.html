@@ -971,7 +971,7 @@ function micProblem(P) {
   if (e === 'service-not-allowed') {
     /* WebKit báo lỗi này khi máy không có bộ nghe cho đúng ngôn ngữ được yêu cầu, hoặc Đọc chính tả/Siri đang tắt; đây không phải quyền micro. */
     toast('Máy này chưa nghe được ' + tieng + ' (mã lỗi: service-not-allowed, không phải lỗi quyền micro). ' +
-      (IOS ? 'Trên iPhone: vào Cài đặt > Cài đặt chung > Bàn phím, bật Đọc chính tả, và thêm bàn phím ' + tieng + ' nếu chưa có; xong tải lại trang. ' : '') +
+      (IOS ? 'Trên iPhone: vào Cài đặt > Cài đặt chung > Bàn phím > Bàn phím > Thêm bàn phím mới, thêm ' + tieng + '; quay lại mục Bàn phím, giữ Đọc chính tả đang bật và đánh dấu ' + tieng + ' trong Ngôn ngữ đọc chính tả nếu có mục đó; xong tải lại trang. ' : '') +
       'Trong lúc chờ: chạm ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + ', chuyển bàn phím sang ' + tieng + ' và dùng micro của bàn phím.', 15000);
     return;
   }
