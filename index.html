@@ -65,7 +65,7 @@ button,select,textarea,input{font:inherit;color:inherit}
 .mic.off{background:var(--surface);color:var(--muted);border:1.5px dashed var(--line)}
 .mic:disabled{opacity:.35;cursor:default}
 .ghost{background:transparent;color:var(--muted);width:42px;height:42px}
-#toast{position:absolute;left:14px;right:14px;top:10px;background:var(--ink);color:var(--bg);border-radius:12px;padding:10px 14px;font-size:14px;line-height:1.4;z-index:3}
+#toast{position:fixed;left:50%;top:calc(12px + env(safe-area-inset-top));transform:translateX(-50%);box-sizing:border-box;width:min(612px,calc(100% - 28px));background:var(--ink);color:var(--bg);border-radius:12px;padding:10px 14px;font-size:14px;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:30}
 
 #mid{background:var(--surface);border-block:1px solid var(--line)}
 #bar{display:flex;align-items:center;gap:8px;padding:6px 8px 6px 14px}
@@ -134,7 +134,6 @@ button,select,textarea,input{font:inherit;color:inherit}
   </div>
 
   <section class="pane" id="host" lang="vi" aria-label="Phía tiếng Việt">
-    <div id="toast" role="status" hidden></div>
     <div class="feed" id="host-feed" aria-live="polite"></div>
     <div class="editbar" id="host-edit" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg><span class="grow">Đang sửa câu đã gửi</span>
@@ -242,8 +241,10 @@ button,select,textarea,input{font:inherit;color:inherit}
           <input type="radio" name="share-you" id="share-chi" value="chi" checked><label for="share-chi">chị</label>
         </fieldset>
         <button type="button" class="btn main" id="share-make">Tạo link và gửi</button>
+        <p class="help" id="share-msg" role="status" hidden></p>
         <label class="vh" for="share-out">Link cài sẵn</label>
         <input class="field" id="share-out" type="text" readonly hidden>
+        <button type="button" class="btn" id="share-copy" hidden>Chép link</button>
         <p class="help">Người nhận mở link một lần là máy họ có sẵn khóa. Ai có link này cũng dùng được khóa, nên chỉ gửi riêng cho người nhận.</p>
       </div>
     </section>
@@ -254,6 +255,8 @@ button,select,textarea,input{font:inherit;color:inherit}
     </div>
   </div>
 </div>
+
+<div id="toast" role="status" hidden></div>
 
 <script>
 (() => {
@@ -960,6 +963,13 @@ function micToggle(P) {
 
 /* ---------- Khóa API ---------- */
 const maskKey = (k) => (k.length > 14 ? k.slice(0, 10) + '…' + k.slice(-4) : '…');
+/* Chỉ chặn chuỗi chắc chắn không phải khóa; khóa đúng hay sai do Claude API trả lời khi thử. */
+function keyProblem(k) {
+  if (/\s/.test(k)) return 'Đoạn vừa dán có dấu cách hoặc xuống dòng ở giữa, nên không phải một khóa. Chép lại khóa từ Claude Console.';
+  if (/[^\x21-\x7e]/.test(k)) return 'Đoạn vừa dán có ký tự lạ (chữ có dấu hoặc ký hiệu), nên không phải một khóa. Chép lại khóa từ Claude Console.';
+  if (k.length < 20) return 'Đoạn vừa dán quá ngắn để là một khóa. Chép lại cả chuỗi khóa từ Claude Console.';
+  return '';
+}
 function paintKey() {
   $('key-state').textContent = apiKey ? 'Máy này đang dùng khóa ' + maskKey(apiKey) + '.' : 'Máy này chưa có khóa.';
   $('key-clear').hidden = !apiKey;
@@ -1058,24 +1068,65 @@ sheet.addEventListener('change', (e) => {
 $('key-save').addEventListener('click', async () => {
   const k = $('key-input').value.trim();
   if (!k) { setKeyTest(apiKey ? '' : 'Chưa dán khóa.', 'bad'); if (apiKey) { await testKey(); } return; }
-  if (!/^sk-ant-/.test(k)) { setKeyTest('Khóa của Claude bắt đầu bằng sk-ant-. Kiểm tra lại đoạn vừa dán.', 'bad'); return; }
+  const bad = keyProblem(k);
+  if (bad) { setKeyTest(bad, 'bad'); return; }
   saveKey(k);
   $('key-input').value = '';
   await testKey();
 });
 $('key-clear').addEventListener('click', () => { saveKey(''); setKeyTest('Đã xóa khóa khỏi máy này.'); });
 
+/* ---------- Link cài sẵn cho người khác (mọi thông báo hiện ngay dưới nút, không bị bảng Cài đặt che) ---------- */
+function shareMsg(text, cls) {
+  const el = $('share-msg');
+  el.textContent = text;
+  el.className = 'help' + (cls ? ' ' + cls : '');
+  el.hidden = !text;
+}
+function copyLink(url, note) {
+  const out = $('share-out');
+  const done = () => shareMsg('Đã chép link' + note + '. Mở Zalo hoặc Tin nhắn, dán vào khung chat với người nhận rồi gửi.', 'ok');
+  const manual = () => {
+    try { out.focus(); out.select(); out.setSelectionRange(0, out.value.length); } catch (e) {}
+    shareMsg('Trình duyệt không cho chép tự động. Link đang được bôi đen trong ô bên dưới: bấm giữ rồi chọn Sao chép, hoặc bấm Cmd+C / Ctrl+C.', 'bad');
+  };
+  try { navigator.clipboard.writeText(url).then(done, manual); } catch (e) { manual(); }
+}
 $('share-make').addEventListener('click', () => {
-  const k = $('share-key').value.trim() || apiKey;
-  if (!k) { toast('Chưa có khóa nào để đưa vào link.'); return; }
-  if (!/^sk-ant-/.test(k)) { toast('Khóa của Claude bắt đầu bằng sk-ant-. Kiểm tra lại đoạn vừa dán.'); return; }
+  const typed = $('share-key').value.trim();
+  const k = typed || apiKey;
+  if (!k) {
+    shareMsg('Chưa có khóa để đưa vào link: dán khóa của người nhận vào ô phía trên, hoặc lưu khóa cho máy này ở mục Khóa API.', 'bad');
+    try { $('share-key').focus(); } catch (e) {}
+    return;
+  }
+  const bad = keyProblem(k);
+  if (bad) { shareMsg(bad, 'bad'); return; }
   const you = $('share-chi').checked ? 'chi' : 'anh';
   const url = location.origin + location.pathname + '#k=' + encodeURIComponent(k) + '&g=' + you + '&l=' + encodeURIComponent(prefs.lang);
   const out = $('share-out');
   out.value = url;
   out.hidden = false;
-  const copy = () => { try { navigator.clipboard.writeText(url).then(() => toast('Đã chép link.'), () => { out.focus(); out.select(); }); } catch (e) { out.focus(); out.select(); } };
-  if (navigator.share) { try { navigator.share({title: 'Phiên dịch hai chiều', url}).catch(copy); } catch (e) { copy(); } } else copy();
+  $('share-copy').hidden = false;
+  const note = typed ? '' : ' (link dùng khóa của máy này)';
+  if (navigator.share) {
+    shareMsg('Đang mở bảng chia sẻ của máy…');
+    let p;
+    try { p = navigator.share({title: 'Phiên dịch hai chiều', url}); } catch (e) { copyLink(url, note); return; }
+    Promise.resolve(p).then(
+      () => shareMsg('Đã chuyển link sang ứng dụng vừa chọn' + note + '.', 'ok'),
+      (e) => {
+        if (e && e.name === 'AbortError') shareMsg('Đã đóng bảng chia sẻ, chưa gửi. Link ở ô bên dưới, bấm Chép link để gửi cách khác.');
+        else copyLink(url, note);
+      }
+    );
+  } else {
+    copyLink(url, note);
+  }
+});
+$('share-copy').addEventListener('click', () => {
+  const url = $('share-out').value;
+  if (url) copyLink(url, $('share-key').value.trim() ? '' : ' (link dùng khóa của máy này)');
 });
 
 $('copy').addEventListener('click', () => {
