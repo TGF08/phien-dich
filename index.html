@@ -35,7 +35,11 @@ button,select,textarea,input{font:inherit;color:inherit}
 .msg .sub{margin:4px 0 0;font-size:13px;line-height:1.35;font-weight:400;color:var(--muted);white-space:pre-wrap}
 .msg.inc{align-self:flex-start;background:var(--surface);border-left:4px solid var(--them);border-bottom-left-radius:4px;font-size:var(--fs);line-height:1.3;font-weight:500}
 .feed>.msg.inc:last-child{font-size:calc(var(--fs)*1.1)}
-.msg.own{align-self:flex-end;background:var(--me-soft);border-bottom-right-radius:4px;font-size:calc(var(--fs)*.76);cursor:pointer}
+.msg.own{align-self:flex-end;background:var(--me-soft);border-bottom-right-radius:4px;font-size:calc(var(--fs)*.76)}
+.msg .time{flex:none;font-size:12px;line-height:1;font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.msg.own .meta{justify-content:flex-end}
+.msg .edit{flex:none;width:30px;height:30px;display:grid;place-items:center;border-radius:50%;border:1.5px solid var(--line);background:transparent;color:var(--muted);padding:0;cursor:pointer}
+.msg .edit svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .msg.own.editing{outline:2px solid var(--me);outline-offset:1px}
 .msg.live{outline:1.5px dashed var(--line);outline-offset:-1.5px}
 .msg.inc.live{background:transparent;border-left-style:dashed}
@@ -296,6 +300,9 @@ const LANGS = [
   {code:'hi', sr:'hi-IN', native:'हिन्दी', vi:'Tiếng Hindi', en:'Hindi', ph:'या यहाँ लिखें…', hold:'बोलने के लिए माइक्रोफ़ोन बटन दबाए रखें।', hint:'जवाब यहाँ हिंदी में दिखेंगे।'},
   {code:'ar', sr:'ar-SA', rtl:true, native:'العربية', vi:'Tiếng Ả Rập', en:'Arabic', ph:'أو اكتب هنا…', hold:'اضغط مطولاً على زر الميكروفون للتحدث.', hint:'ستظهر الردود هنا بالعربية.'}
 ];
+const ICON_EDIT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg>';
+const pad2 = (n) => String(n).padStart(2, '0');
+const hms = (ms) => { const d = new Date(ms); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); };
 const ICON_SPK = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 9a4 4 0 0 1 0 6"/></svg>';
 
 /* ---------- Lưu trên máy ---------- */
@@ -657,11 +664,11 @@ function commit(P, raw) {
   if (editing && editing.from === P) {
     const t = editing;
     t.job.ctl.abort();
-    t.src = text; t.lang = job.lang; t.job = job; t.seed = ''; t.said = false;
+    t.src = text; t.lang = job.lang; t.job = job; t.seed = ''; t.said = false; t.editedAt = Date.now();
     job.turn = t;
     stopEdit(P, true);
   } else {
-    const t = {id: ++seq, from: P, src: text, lang: job.lang, job, seed, said: false};
+    const t = {id: ++seq, from: P, src: text, lang: job.lang, job, seed, said: false, at: Date.now(), editedAt: 0};
     job.turn = t;
     turns.push(t);
     if (job.state === 'done') maybeSay(t);
@@ -736,6 +743,8 @@ function buildItems(P) {
       it.note = 'Bản dịch bị cắt vì quá dài.';
     }
     it.speak = !own && job.state === 'done' && !!job.dst && canSay;
+    it.time = hms(t.at) + (t.editedAt ? (P === 'host' ? ' · sửa lúc ' : ' · edited ') + hms(t.editedAt) : '');
+    it.canEdit = own;
     items.push(it);
   }
   const mine = draft[P], theirs = draft[O];
@@ -744,7 +753,7 @@ function buildItems(P) {
   if (!items.length) {
     const L = curLang();
     let text;
-    if (P === 'host') text = SR ? 'Giữ nút micro rồi nói, thả tay là gửi. Lời nhận được hiện ở đây để kiểm tra, lời dịch hiện ở nửa bên kia. Chạm vào câu của mình nếu cần sửa.' : 'Trình duyệt này không có bộ nhận giọng nói. Gõ vào ô bên dưới, hoặc dùng micro của bàn phím.';
+    if (P === 'host') text = SR ? 'Giữ nút micro rồi nói, thả tay là gửi. Lời nhận được hiện ở đây để kiểm tra, lời dịch hiện ở nửa bên kia. Câu nào máy nghe sai thì bấm nút bút chì dưới câu đó để sửa.' : 'Trình duyệt này không có bộ nhận giọng nói. Gõ vào ô bên dưới, hoặc dùng micro của bàn phím.';
     else text = (SR ? L.hold + ' ' : '') + L.hint;
     items.push({key: 'hint', kind: 'hint', text, lang: paneLang || L.sr});
   }
@@ -760,9 +769,13 @@ function makeMsg(key, P) {
   spk.setAttribute('aria-label', P === 'host' ? 'Đọc to câu này' : 'Read aloud');
   spk.innerHTML = ICON_SPK;
   const note = document.createElement('button'); note.type = 'button'; note.className = 'note';
-  meta.append(spk, note);
+  const time = document.createElement('span'); time.className = 'time';
+  const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'edit';
+  edit.setAttribute('aria-label', P === 'host' ? 'Sửa câu này' : 'Edit this message');
+  edit.innerHTML = ICON_EDIT;
+  meta.append(time, spk, edit, note);
   el.append(p, sub, meta);
-  el._p = p; el._sub = sub; el._meta = meta; el._spk = spk; el._note = note;
+  el._p = p; el._sub = sub; el._meta = meta; el._spk = spk; el._note = note; el._time = time; el._edit = edit;
   return el;
 }
 function paintMsg(el, it) {
@@ -777,7 +790,11 @@ function paintMsg(el, it) {
   el._note.hidden = !it.note;
   el._note.textContent = it.note || '';
   el._note.disabled = !it.retry;
-  el._meta.hidden = el._spk.hidden && el._note.hidden;
+  const time = it.time || '';
+  if (el._time.textContent !== time) el._time.textContent = time;
+  el._time.hidden = !time;
+  el._edit.hidden = !it.canEdit;
+  el._meta.hidden = el._spk.hidden && el._note.hidden && el._time.hidden && el._edit.hidden;
   el._it = it;
 }
 function renderPane(P, toEnd) {
@@ -1134,7 +1151,8 @@ $('copy').addEventListener('click', () => {
   const text = turns.map((t) => {
     const who = t.from === 'host' ? 'Tiếng Việt' : t.lang.native;
     const to = t.from === 'host' ? t.lang.native : 'Tiếng Việt';
-    return who + ': ' + t.src + '\n→ ' + to + ': ' + (t.job.dst || '(chưa dịch được)');
+    const when = '[' + hms(t.at) + (t.editedAt ? ', sửa lúc ' + hms(t.editedAt) : '') + '] ';
+    return when + who + ': ' + t.src + '\n→ ' + to + ': ' + (t.job.dst || '(chưa dịch được)');
   }).join('\n\n');
   try { navigator.clipboard.writeText(text).then(() => toast('Đã chép hội thoại.'), () => toast('Trình duyệt không cho chép tự động.')); } catch (e) { toast('Trình duyệt không cho chép tự động.'); }
   closeSheet();
@@ -1190,7 +1208,7 @@ for (const P of ['host', 'guest']) {
     const btn = ev.target.closest('button');
     if (btn && btn.classList.contains('spk')) { say(msg._it.text, P === 'host' ? 'vi-VN' : (msg._it.turn ? msg._it.turn.lang.sr : curLang().sr)); return; }
     if (btn && btn.classList.contains('note')) { retry(msg._it.turn); return; }
-    if (msg._it.kind === 'own' && msg._it.turn && !msg._it.live) startEdit(msg._it.turn, P);
+    if (btn && btn.classList.contains('edit') && msg._it.turn) startEdit(msg._it.turn, P);   // chỉ nút bút chì mới mở chế độ sửa
   });
 }
 
