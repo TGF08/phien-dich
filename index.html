@@ -69,6 +69,8 @@ button,select,textarea,input{font:inherit;color:inherit}
 .mic.off{background:var(--surface);color:var(--muted);border:1.5px dashed var(--line)}
 .mic:disabled{opacity:.35;cursor:default}
 .ghost{background:transparent;color:var(--muted);width:42px;height:42px}
+#offer{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);box-sizing:border-box;width:min(612px,calc(100% - 28px));background:var(--surface);color:var(--ink);border:1.5px solid var(--warn);border-radius:12px;padding:12px 14px;font-size:14px;line-height:1.45;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:31}
+#offer p{margin:0 0 10px}
 #toast{position:fixed;left:50%;top:calc(50% + 36px);transform:translateX(-50%);pointer-events:none;box-sizing:border-box;width:min(612px,calc(100% - 28px));background:var(--ink);color:var(--bg);border-radius:12px;padding:10px 14px;font-size:14px;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:30}
 
 #mid{background:var(--surface);border-block:1px solid var(--line)}
@@ -239,7 +241,7 @@ button,select,textarea,input{font:inherit;color:inherit}
         <button type="button" class="btn" id="mic-probe">Kiểm tra micro</button>
         <button type="button" class="btn" id="mic-probe-copy">Chép kết quả</button>
       </div>
-      <p class="help">Kiểm tra micro hỏi máy lần lượt từng thứ tiếng xem Safari có chịu nghe không, mất chừng 10 giây, không cần nói gì và không gọi Claude. Chép kết quả chép dòng chẩn đoán, nhật ký 30 lần bấm micro gần nhất và kết quả kiểm tra; trong đó không có khóa và không có lời đã nói.</p>
+      <p class="help">Kiểm tra micro hỏi máy lần lượt từng thứ tiếng xem Safari có chịu nghe không, mất chừng 10 giây, không cần nói gì và không gọi Claude. Trên iPhone chạy iOS 27, kiểm tra xong micro có thể không nghe trong khoảng 1 phút, vì bước này phải cắt ngang từng lượt nghe. Chép kết quả chép dòng chẩn đoán, nhật ký 30 lần bấm micro gần nhất và kết quả kiểm tra; trong đó không có khóa và không có lời đã nói.</p>
       <p class="help" id="mic-probe-out" role="status" style="white-space:pre-wrap" hidden></p>
     </fieldset>
 
@@ -270,6 +272,13 @@ button,select,textarea,input{font:inherit;color:inherit}
 </div>
 
 <div id="toast" role="status" hidden></div>
+<div id="offer" role="alertdialog" aria-labelledby="offer-text" hidden>
+  <p id="offer-text"></p>
+  <div class="row">
+    <button type="button" class="btn main" id="offer-yes">Bật kiểu Tự ngắt</button>
+    <button type="button" class="btn" id="offer-no">Để sau</button>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -893,6 +902,18 @@ const micLog = {side: '', asked: '', got: '', err: '', msg: ''};
    và nhớ cách viết đã nghe được cho những lần sau. */
 const K_SRTAG = 'pd2c.srtag2';                          // khóa mới: bỏ các mã mà bản trước đã nhớ sau một lần bị từ chối
 const K_SRLOG = 'pd2c.srlog';
+const K_ASK = 'pd2c.autoask';
+/* Lời mời bật kiểu Tự ngắt. Báo lỗi WebKit 321436 (iOS 27, chưa sửa): sau lượt nghe đầu, các lượt sau bật được mà không ra chữ;
+   cách duy nhất có người thử được trên máy thật là đọc một câu trước mỗi lượt và không cắt lượt nghe bằng stop() hay abort().
+   Trang chỉ hỏi, không tự đổi kiểu: kiểu micro chỉ đổi khi người dùng chạm nút trong lời mời hoặc chọn trong Cài đặt. */
+const SAFARI_VER = IOS ? parseInt((UA.match(/Version\/(\d+)/) || [])[1] || '0', 10) : 0;
+let offerOff = false, everHeard = false, deafRun = 0;
+function offerAuto(why) {
+  if (offerOff || !SR || !canSay || prefs.sr === 'auto' || !$('offer').hidden) return;
+  $('offer-text').textContent = why + ' Kiểu Tự ngắt: chạm nút micro một lần (không giữ), chờ máy đọc xong câu báo rồi nói, ngừng nói thì máy tự gửi.';
+  $('offer').hidden = false;
+}
+function closeOffer() { $('offer').hidden = true; offerOff = true; }
 try { store.del('pd2c.srtag'); } catch (e) {}
 const TAGS = {
   'zh-CN': ['zh-CN', 'zh-Hans-CN', 'zh_CN', 'cmn-Hans-CN', 'zh-Hans', 'zh'],
@@ -1117,7 +1138,7 @@ function playCue(P) {
   const lang = P === 'host' ? 'vi-VN' : (CUE[code] ? curLang().sr : 'en-US');
   logEv('câu báo');
   try {
-    speechSynthesis.cancel();
+    if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();   // gọi cancel() khi không có gì đang đọc dễ làm iPhone nuốt câu kế tiếp
     cueU = new SpeechSynthesisUtterance(text);
     cueU.lang = lang;
     cueU.onend = go;
@@ -1187,7 +1208,8 @@ function paintMicDiag() {
   const el = $('mic-diag');
   if (!el) return;
   const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
-  el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '. ' + deviceInfo() + '.' +
+  el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '. ' + deviceInfo() + '. Kiểu micro đang chọn: ' +
+    (prefs.sr === 'auto' ? 'Tự ngắt' : (prefs.sr === 'single' ? 'Từng câu' : 'Liền một mạch')) + '.' +
     (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err + (micLog.msg ? ' (' + micLog.msg + ')' : '') : '') + '.' : '') +
     (Object.keys(goodTag).length ? ' Mã máy này đã nghe được: ' + Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') + '.' : '') +
     (srLog.length ? '\nCác lần bấm micro gần nhất:\n' + srLog.slice(-6).join('\n') : '');
@@ -1283,7 +1305,16 @@ function endSession() {
     micLog.got = wrong ? (P === 'host' ? 'không giống tiếng Việt' : 'giống tiếng Việt') : 'đúng tiếng';
     if (wrong) warnWrongLang(P);
   }
+  /* Lượt giữ nút mà bộ nghe đã bật, giữ từ 1,5 giây trở lên, không lỗi quyền hay lỗi mã, mà không ra chữ nào: tính là lượt điếc. */
+  const heldMs = pressEv ? Date.now() - pressEv.t : 0;
+  const deaf = !auto && !text && !fatal && runLive && heldMs >= 1500 && (!lastErr || lastErr === 'aborted' || lastErr === 'no-speech');
+  if (text) { everHeard = true; deafRun = 0; } else if (deaf) deafRun += 1;
+  if (deaf) logEv('lượt điếc thứ ' + deafRun);
   logPressEnd((text ? 'kết thúc có chữ, ' + micLog.got : 'kết thúc không có chữ') + (restarts ? ', tự bật lại ' + restarts + ' lần' : ''));
+  if (deaf && IOS && (everHeard || deafRun >= 2)) {
+    offerAuto('Micro vừa bật ' + (heldMs / 1000).toFixed(1) + ' giây mà không ra chữ nào' + (everHeard ? ', trong khi lượt trước có chữ' : '') +
+      '. Hiện tượng này trùng với một lỗi của iOS 27 đã có người báo cho Apple (WebKit 321436): sau lượt đầu, kiểu giữ nút không nghe nữa. Nếu bật kiểu Tự ngắt bây giờ thì trước lượt kế tiếp cần tắt hẳn Safari rồi mở lại trang, hoặc chờ khoảng 1 phút.');
+  }
   if (text && doSend) {
     draft[P].text = text;
     commit(P, text);
@@ -1690,8 +1721,21 @@ paintMic();
 paintKey();
 paintMeter();
 applyPrefs();
+$('offer-yes').addEventListener('click', () => {
+  const wasDeaf = deafRun > 0;
+  prefs.sr = 'auto';
+  save(); applyPrefs();
+  $('offer').hidden = true;
+  store.set(K_ASK, '1');
+  toast(wasDeaf ? 'Đã bật kiểu Tự ngắt. Micro đang không nghe sẵn rồi: tắt hẳn Safari rồi mở lại trang (hoặc chờ khoảng 1 phút), sau đó chạm nút micro một lần, chờ máy đọc xong câu báo rồi nói.'
+    : 'Đã bật kiểu Tự ngắt. Chạm nút micro một lần (không giữ), chờ máy đọc xong câu báo rồi nói. Muốn đổi lại: Cài đặt, mục Kiểu nghe của micro.', 12000);
+});
+$('offer-no').addEventListener('click', () => { closeOffer(); store.set(K_ASK, '1'); });
 if (imported) toast('Đã cài khóa từ link. Máy này dùng được ngay.', 5000);
 if (!apiKey) { setBanner(ERR.no_key, true); openSheet(); }
+else if (SAFARI_VER >= 27 && !store.get(K_ASK)) {
+  offerAuto('Máy này chạy Safari ' + SAFARI_VER + '. Bản này có một lỗi đã có người báo cho Apple và chưa được sửa (WebKit 321436): micro kiểu giữ nút chỉ nghe được lượt đầu, các lượt sau bật mà không ra chữ.');
+}
 })();
 </script>
 </body>
