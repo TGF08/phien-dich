@@ -69,7 +69,7 @@ button,select,textarea,input{font:inherit;color:inherit}
 .mic.off{background:var(--surface);color:var(--muted);border:1.5px dashed var(--line)}
 .mic:disabled{opacity:.35;cursor:default}
 .ghost{background:transparent;color:var(--muted);width:42px;height:42px}
-#toast{position:fixed;left:50%;top:calc(12px + env(safe-area-inset-top));transform:translateX(-50%);box-sizing:border-box;width:min(612px,calc(100% - 28px));background:var(--ink);color:var(--bg);border-radius:12px;padding:10px 14px;font-size:14px;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:30}
+#toast{position:fixed;left:50%;top:calc(50% + 36px);transform:translateX(-50%);pointer-events:none;box-sizing:border-box;width:min(612px,calc(100% - 28px));background:var(--ink);color:var(--bg);border-radius:12px;padding:10px 14px;font-size:14px;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,.25);z-index:30}
 
 #mid{background:var(--surface);border-block:1px solid var(--line)}
 #bar{display:flex;align-items:center;gap:8px;padding:6px 8px 6px 14px}
@@ -232,6 +232,7 @@ button,select,textarea,input{font:inherit;color:inherit}
       <input type="radio" name="sr" id="sr-cont" value="cont"><label for="sr-cont">Liền một mạch</label>
       <input type="radio" name="sr" id="sr-single" value="single"><label for="sr-single">Từng câu</label>
       <p class="help">Nếu micro tự tắt giữa chừng hoặc chữ bị lặp, đổi sang kiểu còn lại.</p>
+      <p class="help" id="mic-diag"></p>
     </fieldset>
 
     <section>
@@ -856,9 +857,21 @@ function paintMic() {
     m.disabled = !!listening && listening !== P;
   }
 }
-function wireRec() {
-  rec.onresult = (ev) => {
-    if (!listening) return;
+/* Trình duyệt nhân Chromium (Chrome Android, Chrome/Edge máy tính) bỏ qua lang đổi trên bộ nhận giọng nói đã dùng,
+   nên mỗi khi đổi ngôn ngữ phải tạo bộ mới. Nhân WebKit (mọi trình duyệt trên iPhone, Safari máy Mac) thì ngược lại:
+   chỉ bộ tạo đầu tiên trong trang nhận lang, nên giữ một bộ duy nhất và đặt lang trước mỗi lần bật. */
+const UA = navigator.userAgent || '';
+const IOS = /iPhone|iPad|iPod/.test(UA) || (/Macintosh/.test(UA) && (navigator.maxTouchPoints || 0) > 1);
+const IS_BLINK = !IOS && (/Chrome\/\d|Chromium\/\d|Edg\/\d/.test(UA) ||
+  !!(navigator.userAgentData && (navigator.userAgentData.brands || []).some((b) => /Chromium/.test(b.brand))));
+const BROWSER = IOS ? (/CriOS/.test(UA) ? 'Chrome trên iPhone (nhân Safari)' : (/FxiOS/.test(UA) ? 'Firefox trên iPhone (nhân Safari)' : 'Safari trên iPhone/iPad'))
+  : (/Android/.test(UA) ? (IS_BLINK ? 'Chrome trên Android' : 'trình duyệt Android')
+  : (IS_BLINK ? 'Chrome/Edge trên máy tính' : (/Safari\//.test(UA) ? 'Safari trên máy Mac' : 'trình duyệt khác')));
+let recLang = '';
+const micLog = {side: '', asked: '', got: ''};
+function wireRec(r) {
+  r.onresult = (ev) => {
+    if (r !== rec || !listening) return;
     const tight = !!micLang(listening).tight;
     let acc = '';
     for (let i = 0; i < ev.results.length; i++) {
@@ -872,13 +885,28 @@ function wireRec() {
     micSeg = acc;
     setDraft(listening, joinText(micBase, micSeg, tight), 'mic');
   };
-  rec.onerror = (ev) => { lastErr = (ev && ev.error) || 'unknown'; };
-  rec.onend = () => endSession();
+  r.onerror = (ev) => { if (r === rec) lastErr = (ev && ev.error) || 'unknown'; };
+  r.onend = () => { if (r === rec) endSession(); };
 }
 function startRec(P) {
-  if (!rec) { rec = new SR(); wireRec(); }
+  const lang = micLang(P).sr;
+  /* Safari dựng bộ nhận theo ngôn ngữ của trang nếu lúc đó lang còn trống: đổi ngôn ngữ trang sang tiếng của người nói trước. */
+  try { document.documentElement.lang = lang; } catch (e) {}
+  if (rec && IS_BLINK && recLang !== lang) {
+    const old = rec;
+    rec = null;
+    old.onresult = old.onerror = old.onend = null;
+    try { old.abort(); } catch (e) {}
+  }
+  if (!rec) {
+    rec = new SR();
+    rec.lang = lang;                                   // đặt ngay sau khi tạo, trước mọi thao tác khác
+    wireRec(rec);
+  }
   lastErr = '';
-  rec.lang = micLang(P).sr;
+  rec.lang = lang;
+  recLang = lang;
+  micLog.side = P; micLog.asked = lang; micLog.got = '';
   rec.continuous = prefs.sr !== 'single';
   rec.interimResults = true;
   rec.maxAlternatives = 1;
@@ -904,6 +932,38 @@ function stopListening(P, sendAfter) {
   clearTimeout(stopTimer);
   stopTimer = setTimeout(() => { if (listening === P) { try { rec.abort(); } catch (e) {} endSession(); } }, 1500);
 }
+/* Kiểm tra chữ máy nghe được có đúng tiếng của bên đó không (dựa vào chữ viết, không gọi Claude). */
+const VI_ONLY = /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/gi;   // chữ chỉ tiếng Việt mới có
+const VI_ANY = /[àáâãèéêìíòóôõùúýăđĩũơưạ-ỹ]/gi;
+const SCRIPT = {zh: /[一-鿿]/g, ja: /[぀-ヿ一-鿿]/g, ko: /[가-힯]/g, th: /[฀-๿]/g,
+  lo: /[຀-໿]/g, km: /[ក-៿]/g, hi: /[ऀ-ॿ]/g, ar: /[؀-ۿ]/g, ru: /[Ѐ-ӿ]/g};
+const count = (s, re) => (s.match(re) || []).length;
+function heardWrong(P, text) {
+  const re = SCRIPT[curLang().code.slice(0, 2)];
+  if (P === 'host') {
+    if (count(text, VI_ANY)) return false;
+    if (re) return count(text, re) >= 2;
+    return text.split(/\s+/).filter(Boolean).length >= 4;   // 4 từ trở lên mà không có dấu tiếng Việt nào
+  }
+  if (re) return count(text, re) === 0 && count(text, VI_ANY) >= 1;
+  return count(text, VI_ONLY) >= 2;
+}
+const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
+function warnWrongLang(P) {
+  const L = curLang();
+  if (P === 'guest') {
+    toast('Máy vừa nghe phía khách thành tiếng Việt, không phải ' + lowerFirst(L.vi) + ' (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: chạm ô nhập phía khách, chuyển bàn phím điện thoại sang ' + lowerFirst(L.vi) + ' và dùng micro của bàn phím.', 12000);
+  } else {
+    toast('Máy vừa nghe phía tiếng Việt thành tiếng khác (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: chạm ô nhập tiếng Việt, chuyển bàn phím sang tiếng Việt và dùng micro của bàn phím.', 12000);
+  }
+}
+function paintMicDiag() {
+  const el = $('mic-diag');
+  if (!el) return;
+  const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
+  el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '.' +
+    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + '.' : '');
+}
 function micProblem(P) {
   const e = lastErr;
   if (e === 'not-allowed' || e === 'service-not-allowed') {
@@ -915,7 +975,7 @@ function micProblem(P) {
       toast('Trình duyệt chưa cho trang dùng micro hoặc nhận giọng nói. Trên iPhone: bật Đọc chính tả trong Cài đặt > Cài đặt chung > Bàn phím, và cho phép Micro cho trang này trong Safari.', 9000);
     }
   } else if (e === 'language-not-supported') {
-    toast('Máy này không nhận giọng ' + (P === 'host' ? 'tiếng Việt' : curLang().vi.toLowerCase()) + '. Hãy gõ thay cho nói.', 6000);
+    toast('Máy này không nhận giọng ' + (P === 'host' ? 'tiếng Việt' : lowerFirst(curLang().vi)) + '. Hãy gõ thay cho nói.', 6000);
   } else if (e === 'audio-capture') {
     toast('Không tìm thấy micro trên máy này.');
   } else if (e === 'network') {
@@ -939,8 +999,14 @@ function endSession() {
   const text = micBase.trim();
   const doSend = stopping && wantSend;
   listening = null; press = null; stopping = false;
+  try { document.documentElement.lang = 'vi'; } catch (e) {}
   paintMic();
   if (fatal) micProblem(P);
+  if (text) {
+    const wrong = heardWrong(P, text);
+    micLog.got = wrong ? (P === 'host' ? 'không giống tiếng Việt' : 'giống tiếng Việt') : 'đúng tiếng';
+    if (wrong) warnWrongLang(P);
+  }
   if (text && doSend) {
     draft[P].text = text;
     commit(P, text);
@@ -1042,7 +1108,7 @@ function applyPrefs() {
 const sheet = $('sheet');
 function openSheet() {
   if (!sheet.hidden) return;
-  paintKey(); paintMeter();
+  paintKey(); paintMeter(); paintMicDiag();
   sheet.hidden = false;
   try { (apiKey ? $('close-settings') : $('key-input')).focus(); } catch (e) {}
 }
