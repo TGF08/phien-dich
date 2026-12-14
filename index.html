@@ -233,6 +233,12 @@ button,select,textarea,input{font:inherit;color:inherit}
       <input type="radio" name="sr" id="sr-single" value="single"><label for="sr-single">Từng câu</label>
       <p class="help">Nếu micro tự tắt giữa chừng hoặc chữ bị lặp, đổi sang kiểu còn lại.</p>
       <p class="help" id="mic-diag"></p>
+      <div class="row" style="width:100%">
+        <button type="button" class="btn" id="mic-probe">Kiểm tra micro</button>
+        <button type="button" class="btn" id="mic-probe-copy" hidden>Chép kết quả</button>
+      </div>
+      <p class="help">Kiểm tra micro hỏi máy lần lượt từng thứ tiếng xem Safari có chịu nghe không, mất chừng 10 giây, không cần nói gì và không gọi Claude.</p>
+      <p class="help" id="mic-probe-out" role="status" style="white-space:pre-wrap" hidden></p>
     </fieldset>
 
     <section>
@@ -843,7 +849,8 @@ function maybeSay(t) {
 
 /* ---------- Micro: giữ để nói (bộ nhận giọng nói của trình duyệt) ---------- */
 let rec = null, listening = null, press = null;
-let stopping = false, wantSend = false, stopTimer = 0, restarts = 0, lastErr = '', deniedCount = 0, holdOK = true;
+let stopping = false, wantSend = false, stopTimer = 0, restarts = 0, lastErr = '', lastMsg = '', deniedCount = 0, holdOK = true;
+let probing = false;
 let micBase = '', micSeg = '';
 const joinText = (a, b, tight) => { a = a.trim(); b = b.trim(); return !a ? b : (!b ? a : (tight ? a + b : a + ' ' + b)); };
 const micLang = (P) => (P === 'host' ? {sr: 'vi-VN', tight: false} : curLang());
@@ -854,7 +861,7 @@ function paintMic() {
     m.classList.toggle('on', listening === P);
     m.classList.toggle('off', !SR);
     m.setAttribute('aria-pressed', String(listening === P));
-    m.disabled = !!listening && listening !== P;
+    m.disabled = probing || (!!listening && listening !== P);
   }
 }
 /* Trình duyệt nhân Chromium (Chrome Android, Chrome/Edge máy tính) bỏ qua lang đổi trên bộ nhận giọng nói đã dùng,
@@ -868,7 +875,7 @@ const BROWSER = IOS ? (/CriOS/.test(UA) ? 'Chrome trên iPhone (nhân Safari)' :
   : (/Android/.test(UA) ? (IS_BLINK ? 'Chrome trên Android' : 'trình duyệt Android')
   : (IS_BLINK ? 'Chrome/Edge trên máy tính' : (/Safari\//.test(UA) ? 'Safari trên máy Mac' : 'trình duyệt khác')));
 let recLang = '';
-const micLog = {side: '', asked: '', got: '', err: ''};
+const micLog = {side: '', asked: '', got: '', err: '', msg: ''};
 /* Mỗi ngôn ngữ có vài cách viết mã. Safari tạo bộ nhận của Apple theo đúng chuỗi mã trang gửi vào, nên nếu máy
    từ chối một cách viết (service-not-allowed / language-not-supported) thì lần bấm sau trang thử cách viết kế tiếp,
    và nhớ cách viết đã nghe được cho những lần sau. */
@@ -878,12 +885,23 @@ const TAGS = {
   'zh-TW': ['zh-TW', 'zh-Hant-TW', 'zh_TW', 'cmn-Hant-TW', 'zh-Hant'],
   'vi-VN': ['vi-VN', 'vi_VN', 'vi']
 };
-const tagsFor = (base) => TAGS[base] || [base, base.replace('-', '_'), base.split('-')[0]];
+/* Đường lùi sang bộ nghe cùng thứ tiếng nhưng vùng khác, thử sau khi mọi cách viết của vùng chính đều bị từ chối.
+   Theo mã nguồn WebKit (SpeechRecognitionPermissionManager, MediaPermissionUtilities), Safari báo service-not-allowed
+   khi iPhone trả lời bộ nhận giọng nói của đúng mã đó là không có hoặc chưa sẵn sàng; mỗi mã là một bộ riêng trên máy,
+   nên máy có thể có bộ Quan thoại Đài Loan (zh-TW) mà không có bộ Quan thoại đại lục (zh-CN), hoặc ngược lại. */
+const ALT = {'zh-CN': ['zh-TW', 'zh-Hant-TW'], 'zh-TW': ['zh-CN', 'zh-Hans-CN']};
+const tagsFor = (base) => (TAGS[base] || [base, base.replace('-', '_'), base.split('-')[0]]).concat(ALT[base] || []);
+const isAltTag = (base, tag) => (ALT[base] || []).includes(tag);
+const START_ERRS = ['service-not-allowed', 'language-not-supported', 'not-allowed'];
+/* Bốn câu message mà WebKit gắn với service-not-allowed; chỉ câu "permission check" là lỗi quyền, không phụ thuộc thứ tiếng. */
+const isPermMsg = (m) => /permission check/i.test(m || '');
 let goodTag = {};
 try { goodTag = JSON.parse(store.get(K_SRTAG) || '{}') || {}; } catch (e) { goodTag = {}; }
 const badTags = {};                                     // cách viết bị từ chối trong lần mở trang này
 const tagTries = [];                                    // nhật ký thử: {tag, result}
-let curTag = '', curBase = '', tagHeard = false;
+let curTag = '', curBase = '', tagHeard = false, altTold = false;
+let tagJudged = false, failedTag = '', nextTag = '';    // kết quả xét mã của lượt nghe đang chạy
+const deadBase = {};                                    // thứ tiếng mà mọi mã đều đã bị từ chối trong lần mở trang này
 function pickTag(base) {
   const list = tagsFor(base), bad = badTags[base] || [];
   if (goodTag[base] && !bad.includes(goodTag[base])) return goodTag[base];
@@ -892,12 +910,20 @@ function pickTag(base) {
 function tagWorked() {
   if (tagHeard || !curBase) return;
   tagHeard = true;
-  tagTries.push({tag: curTag, result: 'nghe được'});
+  delete deadBase[curBase];
+  const lastTry = tagTries[tagTries.length - 1];
+  if (!lastTry || lastTry.tag !== curTag || lastTry.result !== 'nghe được') tagTries.push({tag: curTag, result: 'nghe được'});
+  if (tagTries.length > 24) tagTries.splice(0, tagTries.length - 24);
   if (goodTag[curBase] !== curTag) { goodTag[curBase] = curTag; store.set(K_SRTAG, JSON.stringify(goodTag)); }
+  if (isAltTag(curBase, curTag) && !altTold) {
+    altTold = true;
+    toast('Safari trên máy này từ chối bộ nghe ' + curBase + ' nhưng nhận bộ ' + curTag + ', nên trang dùng bộ ' + curTag + '. Cứ nói bình thường; chữ hiện ra có thể là chữ ' + (/TW|Hant/.test(curTag) ? 'phồn thể' : 'giản thể') + ', lời dịch không đổi.', 9000);
+  }
 }
 /* Trả về cách viết sẽ thử lần sau, hoặc '' nếu đã thử hết. */
 function tagFailed(code) {
-  tagTries.push({tag: curTag, result: code});
+  tagTries.push({tag: curTag, result: code + (lastMsg ? ': ' + lastMsg : '')});
+  if (tagTries.length > 24) tagTries.splice(0, tagTries.length - 24);
   const bad = badTags[curBase] = badTags[curBase] || [];
   if (!bad.includes(curTag)) bad.push(curTag);
   if (goodTag[curBase] === curTag) { delete goodTag[curBase]; store.set(K_SRTAG, JSON.stringify(goodTag)); }
@@ -922,36 +948,46 @@ function wireRec(r) {
     if (acc) tagWorked();
     setDraft(listening, joinText(micBase, micSeg, tight), 'mic');
   };
-  r.onerror = (ev) => { if (r === rec) lastErr = (ev && ev.error) || 'unknown'; };
+  r.onerror = (ev) => {
+    if (r !== rec) return;
+    lastErr = (ev && ev.error) || 'unknown';
+    lastMsg = clip(String((ev && ev.message) || '').trim(), 140);
+    /* Mã nguồn WebKit: lỗi ở bước kiểm tra trước khi nghe chỉ bắn sự kiện error, không bắn end. Tự kết thúc lượt ở đây. */
+    if (START_ERRS.includes(lastErr)) setTimeout(() => { if (r === rec && listening) endSession(); }, 120);
+  };
   r.onend = () => { if (r === rec) endSession(); };
+}
+/* Bỏ bộ nhận đang dùng để lần bật sau tạo bộ mới; sự kiện đến muộn của bộ cũ bị bỏ qua. */
+function dropRec() {
+  const old = rec;
+  rec = null;
+  if (!old) return;
+  old.onresult = old.onerror = old.onend = null;
+  try { old.abort(); } catch (e) {}
 }
 function startRec(P) {
   const base = micLang(P).sr;
   const lang = pickTag(base);
-  curBase = base; curTag = lang; tagHeard = false;
+  curBase = base; curTag = lang; tagHeard = false; tagJudged = false; failedTag = ''; nextTag = '';
   /* Safari dựng bộ nhận theo ngôn ngữ của trang nếu lúc đó lang còn trống: đổi ngôn ngữ trang sang tiếng của người nói trước. */
   try { document.documentElement.lang = lang; } catch (e) {}
-  if (rec && IS_BLINK && recLang !== lang) {
-    const old = rec;
-    rec = null;
-    old.onresult = old.onerror = old.onend = null;
-    try { old.abort(); } catch (e) {}
-  }
+  if (rec && IS_BLINK && recLang !== lang) dropRec();
   if (!rec) {
     rec = new SR();
     rec.lang = lang;                                   // đặt ngay sau khi tạo, trước mọi thao tác khác
     wireRec(rec);
   }
-  lastErr = '';
+  lastErr = ''; lastMsg = '';
   rec.lang = lang;
   recLang = lang;
-  micLog.side = P; micLog.asked = lang; micLog.got = ''; micLog.err = '';
+  micLog.side = P; micLog.asked = lang; micLog.got = ''; micLog.err = ''; micLog.msg = '';
   rec.continuous = prefs.sr !== 'single';
   rec.interimResults = true;
   rec.maxAlternatives = 1;
   try { rec.start(); return true; } catch (e) { lastErr = 'start-failed'; return false; }
 }
 function startListening(P) {
+  if (probing) return;
   stopSay();
   resetDraft(P);
   const isEdit = !!(editing && editing.from === P);
@@ -996,12 +1032,21 @@ function warnWrongLang(P) {
     toast('Máy vừa nghe phía tiếng Việt thành tiếng khác (trình duyệt: ' + BROWSER + '). Thử tải lại trang rồi nói lại. Nếu vẫn sai: chạm ô nhập tiếng Việt, chuyển bàn phím sang tiếng Việt và dùng micro của bàn phím.', 12000);
   }
 }
+/* Thông tin máy để so hai điện thoại với nhau: số bản Safari (trên iPhone, Safari đi kèm iOS nên số này cho biết bản iOS), ngôn ngữ máy. Không chứa khóa. */
+function deviceInfo() {
+  const v = (UA.match(/Version\/([\d.]+)/) || [])[1] || '';
+  const os = (UA.match(/(?:iPhone OS|CPU OS|Android) ([\d_.]+)/) || [])[1] || '';
+  let langs = '';
+  try { langs = (navigator.languages || []).join(', '); } catch (e) {}
+  return 'Bản Safari ' + (v || 'không rõ') + (os ? ', chuỗi hệ điều hành ' + os.replace(/_/g, '.') : '') +
+    ', ngôn ngữ máy ' + (navigator.language || 'không rõ') + (langs && langs !== navigator.language ? ' (' + langs + ')' : '');
+}
 function paintMicDiag() {
   const el = $('mic-diag');
   if (!el) return;
   const where = micLog.side === 'host' ? 'phía tiếng Việt' : (micLog.side === 'guest' ? 'phía khách' : '');
-  el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '.' +
-    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err : '') + '.' : '') +
+  el.textContent = 'Trình duyệt: ' + BROWSER + (SR ? '' : ' (không có bộ nhận giọng nói)') + '. ' + deviceInfo() + '.' +
+    (where ? ' Lần nghe gần nhất: ' + where + ', yêu cầu ' + micLog.asked + (micLog.got ? ', chữ nhận được ' + micLog.got : '') + (micLog.err ? ', mã lỗi ' + micLog.err + (micLog.msg ? ' (' + micLog.msg + ')' : '') : '') + '.' : '') +
     (tagTries.length ? ' Đã thử: ' + tagTries.map((t) => t.tag + ' (' + t.result + ')').join(', ') + '.' : '') +
     (Object.keys(goodTag).length ? ' Mã đang dùng: ' + Object.keys(goodTag).map((k) => k + ' → ' + goodTag[k]).join(', ') + '.' : '');
 }
@@ -1009,18 +1054,21 @@ function micProblem(P) {
   const e = lastErr;
   const L = curLang();
   const tieng = P === 'host' ? 'tiếng Việt' : lowerFirst(L.vi);
+  const why = lastMsg ? ' Safari ghi: "' + lastMsg + '".' : '';
+  if (e === 'service-not-allowed' && isPermMsg(lastMsg)) {
+    /* WebKit: "Speech recognition service permission check has failed" là iPhone chưa cho Safari dùng dịch vụ nhận dạng giọng nói, cho mọi thứ tiếng. */
+    toast('iPhone chưa cho Safari dùng dịch vụ nhận dạng giọng nói, với mọi thứ tiếng (mã lỗi: service-not-allowed).' + why + ' Kiểm tra Siri hoặc Đọc chính tả đang bật và máy không bị giới hạn trong Thời gian sử dụng, rồi tải lại trang.', 12000);
+    return;
+  }
   if (e === 'service-not-allowed' || e === 'language-not-supported') {
-    const tried = curTag, next = tagFailed(e);
-    if (next) {
-      toast('Máy từ chối mã ngôn ngữ ' + tried + ' (mã lỗi: ' + e + '). Trang đã đổi sang cách viết khác là ' + next + '. Giữ nút micro nói lại một lần nữa.', 9000);
+    if (nextTag && !deadBase[curBase]) {
+      /* Người nói thả nút khi trang đang thử dở các mã: lần giữ sau thử tiếp từ mã kế. */
+      toast('Máy từ chối mã ' + failedTag + ' (mã lỗi: ' + e + ').' + why + ' Trang đang thử mã kế tiếp là ' + nextTag + ': giữ nút micro lâu hơn một chút rồi nói.', 9000);
       return;
     }
-  }
-  if (e === 'service-not-allowed') {
-    /* WebKit báo lỗi này khi máy không có bộ nghe cho đúng ngôn ngữ được yêu cầu, hoặc Đọc chính tả/Siri đang tắt; đây không phải quyền micro. */
-    toast('Máy này chưa nghe được ' + tieng + ' (mã lỗi: service-not-allowed, không phải lỗi quyền micro). ' +
-      (IOS ? 'Trên iPhone: vào Cài đặt > Cài đặt chung > Bàn phím > Bàn phím > Thêm bàn phím mới, thêm ' + tieng + '; quay lại mục Bàn phím, giữ Đọc chính tả đang bật và đánh dấu ' + tieng + ' trong Ngôn ngữ đọc chính tả nếu có mục đó; xong tải lại trang. ' : '') +
-      'Trong lúc chờ: chạm ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + ', chuyển bàn phím sang ' + tieng + ' và dùng micro của bàn phím.', 15000);
+    /* Mã nguồn WebKit: lỗi này phát ra khi iPhone trả lời bộ nhận giọng nói của mã được hỏi là không có hoặc chưa sẵn sàng. Trang web không bỏ qua được bước đó. */
+    toast('iPhone này trả lời Safari là chưa có bộ nhận giọng nói ' + tieng + ', trang đã hỏi hết các mã (mã lỗi: ' + e + ').' + why +
+      ' Mở Cài đặt của trang, bấm Kiểm tra micro để xem máy nhận những thứ tiếng nào. Trong lúc chờ: chạm ô nhập ' + (P === 'host' ? 'tiếng Việt' : 'phía khách') + ', chuyển bàn phím sang ' + tieng + ' và dùng micro của bàn phím.', 15000);
     return;
   }
   if (e === 'not-allowed') {
@@ -1047,6 +1095,22 @@ function endSession() {
   const P = listening, tight = !!micLang(P).tight;
   micBase = joinText(micBase, micSeg, tight);
   micSeg = '';
+  /* Máy từ chối đúng mã ngôn ngữ vừa hỏi (không phải lỗi quyền): ghi lại, rồi nếu người nói còn giữ nút thì hỏi ngay mã kế tiếp,
+     kể cả bộ nghe cùng thứ tiếng của vùng khác, không bắt bấm lại. */
+  const langErr = lastErr === 'language-not-supported' || (lastErr === 'service-not-allowed' && !isPermMsg(lastMsg));
+  if (langErr && !tagJudged) {
+    tagJudged = true;
+    failedTag = curTag;
+    nextTag = tagFailed(lastErr);
+    if (!nextTag) deadBase[curBase] = true;
+  }
+  if (langErr && nextTag && !stopping && !deadBase[curBase]) {
+    setTimeout(() => {
+      if (listening !== P) return;
+      if (stopping || !startRec(P)) endSession();
+    }, 80);
+    return;
+  }
   const fatal = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported', 'network', 'start-failed'].includes(lastErr);
   if (!stopping && !fatal && restarts < 8) {            // micro tự tắt trong khi người nói chưa thả nút: bật lại
     restarts += 1;
@@ -1058,7 +1122,7 @@ function endSession() {
   listening = null; press = null; stopping = false;
   try { document.documentElement.lang = 'vi'; } catch (e) {}
   paintMic();
-  if (lastErr) micLog.err = lastErr;
+  if (lastErr) { micLog.err = lastErr; micLog.msg = lastMsg; }
   if (fatal) micProblem(P);
   if (text) {
     const wrong = heardWrong(P, text);
@@ -1085,7 +1149,7 @@ function noMic(P) {
 function micDown(P, ev) {
   if (!SR || !holdOK) return;                       // hai trường hợp này do sự kiện click xử lý
   if (listening === P) { stopListening(P, true); return; }   // micro đang bật kiểu chạm: lần chạm này là dừng và gửi
-  if (listening) return;
+  if (listening || probing) return;
   press = {P, t0: performance.now()};
   try { els[P].mic.setPointerCapture(ev.pointerId); } catch (e) {}
   startListening(P);
@@ -1099,8 +1163,111 @@ function micUp(P) {
 }
 function micToggle(P) {
   if (listening === P) stopListening(P, true);
-  else if (!listening) startListening(P);
+  else if (!listening && !probing) startListening(P);
 }
+
+/* ---------- Kiểm tra micro: hỏi máy từng thứ tiếng xem Safari có chịu bật bộ nghe không ---------- */
+const PROBES = [
+  ['zh-CN', 'tiếng Trung, đại lục'], ['zh-TW', 'tiếng Trung, Đài Loan'], ['zh-HK', 'tiếng Quảng Đông, Hồng Kông'],
+  ['yue-CN', 'tiếng Quảng Đông, đại lục'], ['vi-VN', 'tiếng Việt'], ['en-US', 'tiếng Anh, Mỹ'], ['', 'để trống, máy tự chọn']
+];
+let probeText = '';
+function probeOne(tag, waitMs) {
+  return new Promise((resolve) => {
+    let r = null, done = false, tm = 0;
+    const t0 = performance.now();
+    const fin = (res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(tm);
+      if (r) { r.onstart = r.onaudiostart = r.onresult = r.onerror = r.onend = null; try { r.abort(); } catch (e) {} }
+      res.tag = tag;
+      res.ms = Math.round(performance.now() - t0);
+      resolve(res);
+    };
+    tm = setTimeout(() => fin({state: 'timeout'}), waitMs);
+    try {
+      r = new SR();
+      if (tag) r.lang = tag;
+      r.continuous = false;
+      r.interimResults = true;
+      r.onstart = r.onaudiostart = r.onresult = () => fin({state: 'ok'});
+      r.onerror = (ev) => fin({state: 'err', code: (ev && ev.error) || 'unknown', msg: clip(String((ev && ev.message) || '').trim(), 140)});
+      r.onend = () => fin({state: 'end'});
+      r.start();
+    } catch (e) {
+      fin({state: 'throw', msg: clip(String((e && e.message) || e), 140)});
+    }
+  });
+}
+function probeLine(res, label) {
+  const name = (res.tag || '(trống)') + ' (' + label + ')';
+  if (res.state === 'ok') return name + ': NHẬN';
+  if (res.state === 'err') return name + ': TỪ CHỐI, mã lỗi ' + res.code + (res.msg ? ', Safari ghi "' + res.msg + '"' : '');
+  if (res.state === 'timeout') return name + ': không trả lời sau ' + Math.round(res.ms / 1000) + ' giây';
+  if (res.state === 'end') return name + ': bộ nghe tắt ngay, không báo lỗi';
+  return name + ': không bật được' + (res.msg ? ' (' + res.msg + ')' : '');
+}
+function probeVerdict(by) {
+  const ok = (t) => by[t] && by[t].state === 'ok';
+  const no = (t) => by[t] && by[t].state === 'err';
+  const perm = Object.keys(by).some((t) => no(t) && (by[t].code === 'not-allowed' || isPermMsg(by[t].msg)));
+  if (perm) return 'Kết luận: máy hoặc Safari chưa cho trang dùng micro hay dịch vụ nhận dạng giọng nói (lỗi quyền, không phụ thuộc thứ tiếng). Cho phép micro rồi bấm kiểm tra lại.';
+  if (ok('zh-CN')) return 'Kết luận: máy này có bộ nghe tiếng Trung đại lục cho Safari. Nút micro phía tiếng Trung dùng được.';
+  if (no('zh-CN') && ok('zh-TW')) return 'Kết luận: máy này từ chối bộ nghe tiếng Trung đại lục (zh-CN) nhưng nhận bộ Đài Loan (zh-TW). Trang sẽ tự dùng bộ zh-TW; chữ hiện ra có thể là chữ phồn thể, lời dịch không đổi.';
+  if (no('zh-CN') && no('zh-TW') && ok('vi-VN')) return 'Kết luận: iPhone này trả lời Safari là chưa có bộ nhận giọng nói tiếng Trung, trong khi tiếng Việt thì có. Bước kiểm tra này nằm trong iOS, trang web không bỏ qua được.';
+  if (no('zh-CN') && no('vi-VN')) return 'Kết luận: máy này từ chối mọi thứ tiếng, tức dịch vụ nhận dạng giọng nói của Safari đang không chạy (không riêng tiếng Trung).';
+  return 'Kết luận: chưa đủ rõ để kết luận từ kết quả trên.';
+}
+async function runProbe() {
+  const out = $('mic-probe-out'), btn = $('mic-probe'), cp = $('mic-probe-copy');
+  if (!SR) { out.hidden = false; out.textContent = 'Trình duyệt này không có bộ nhận giọng nói, nên không kiểm tra được.'; return; }
+  if (listening || probing) return;
+  probing = true;
+  paintMic();
+  btn.disabled = true;
+  cp.hidden = true;
+  out.hidden = false;
+  out.className = 'help';
+  const list = PROBES.slice();
+  const cur = curLang().sr;
+  if (cur && !list.some((x) => x[0] === cur)) list.splice(4, 0, [cur, lowerFirst(curLang().vi)]);
+  let standalone = false;
+  try { standalone = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches; } catch (e) {}
+  const head = 'Kiểm tra micro lúc ' + new Date().toLocaleString('vi-VN') + '\nTrình duyệt: ' + BROWSER + '. ' + deviceInfo() + '. Mở từ biểu tượng ngoài màn hình chính: ' + (standalone ? 'có' : 'không') + '.';
+  const lines = [], by = {};
+  let seenOK = false;
+  try {
+    for (const [tag, label] of list) {
+      out.textContent = head + '\n' + lines.join('\n') + (lines.length ? '\n' : '') + 'Đang hỏi ' + (tag || 'mã để trống') + '…';
+      const res = await probeOne(tag, seenOK ? 4000 : 12000);   // lần đầu chờ lâu hơn vì Safari có thể hiện hộp xin quyền micro
+      if (res.state === 'ok') seenOK = true;
+      by[tag] = res;
+      lines.push(probeLine(res, label));
+      await new Promise((ok) => setTimeout(ok, 350));          // cho máy nhả micro trước khi hỏi mã kế
+    }
+    /* Dùng kết quả cho nút micro: bỏ qua sẵn các mã vừa bị từ chối, và cho phép thử lại đủ vòng. */
+    for (const base of Object.keys(TAGS)) {
+      delete deadBase[base];
+      badTags[base] = tagsFor(base).filter((t) => by[t] && by[t].state === 'err');
+      if (badTags[base].length === tagsFor(base).length) badTags[base] = [];
+    }
+    probeText = head + '\n' + lines.join('\n') + '\n' + probeVerdict(by);
+  } catch (e) {
+    probeText = head + '\n' + lines.join('\n') + '\nKiểm tra bị dừng giữa chừng.';
+  }
+  out.textContent = probeText;
+  cp.hidden = false;
+  btn.disabled = false;
+  probing = false;
+  paintMic();
+}
+$('mic-probe').addEventListener('click', runProbe);
+$('mic-probe-copy').addEventListener('click', () => {
+  if (!probeText) return;
+  const manual = () => toast('Trình duyệt không cho chép tự động. Chụp màn hình phần kết quả giúp em.');
+  try { navigator.clipboard.writeText(probeText).then(() => toast('Đã chép kết quả kiểm tra micro.'), manual); } catch (e) { manual(); }
+});
 
 /* ---------- Khóa API ---------- */
 const maskKey = (k) => (k.length > 14 ? k.slice(0, 10) + '…' + k.slice(-4) : '…');
